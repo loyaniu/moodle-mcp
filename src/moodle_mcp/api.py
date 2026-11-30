@@ -1,9 +1,9 @@
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
-from glom import Coalesce, glom
+from glom import SKIP, Coalesce, glom
 
 from .logger import logger
 from .moodle import (
@@ -44,6 +44,8 @@ class CourseModule(TypedDict):
     id: int
     name: str
     modname: str
+    instance: NotRequired[int]
+    description: NotRequired[str]
     url: str | None
     contents: list[dict] | None
 
@@ -51,6 +53,10 @@ class CourseModule(TypedDict):
 class CourseSection(TypedDict):
     name: str
     section: int
+    summary: NotRequired[str]
+    summaryformat: NotRequired[int]
+    component: NotRequired[str]
+    itemid: NotRequired[int]
     visible: int
     uservisible: bool
     modules: list[CourseModule]
@@ -424,6 +430,8 @@ def get_course_content(courseid: int) -> list[CourseSection]:
         "id": "id",
         "name": "name",
         "modname": "modname",
+        "instance": Coalesce("instance", skip=(None,), default=SKIP),
+        "description": Coalesce("description", skip=(None,), default=SKIP),
         "url": Coalesce("url", default=None),
         "contents": Coalesce("contents", default=None),
     }
@@ -431,6 +439,10 @@ def get_course_content(courseid: int) -> list[CourseSection]:
     section_spec = {
         "name": "name",
         "section": "section",
+        "summary": Coalesce("summary", skip=(None,), default=SKIP),
+        "summaryformat": Coalesce("summaryformat", skip=(None,), default=SKIP),
+        "component": Coalesce("component", skip=(None,), default=SKIP),
+        "itemid": Coalesce("itemid", skip=(None,), default=SKIP),
         "visible": Coalesce("visible", default=1),
         "uservisible": Coalesce("uservisible", default=True),
         "modules": (Coalesce("modules", default=[]), [module_spec]),
