@@ -4,6 +4,9 @@
 
 > A Model Context Protocol (MCP) server implementation that provides capabilities to interact with Moodle LMS.
 
+This is a fork of [loyaniu/moodle-mcp](https://github.com/loyaniu/moodle-mcp) without the course
+catalogue / self-enrolment tools and the course file download tools.
+
 ## Features
 
 The server exposes the following tools.
@@ -17,23 +20,6 @@ The server exposes the following tools.
 | `search_course_materials` | Search across all course materials by query string |
 | `get_course_announcements` | Get announcements from course news forums, optionally filtered by course ID |
 | `get_recent_activity` | Get recent activity and updates across courses since a given time |
-
-### Course files
-
-| Tool | Description |
-| --- | --- |
-| `list_course_files` | List downloadable files with module IDs, filenames, paths and sizes |
-| `download_course_file` | Download one course file to a local directory; returns path, size and SHA-256 |
-| `download_course_files` | Download all files of a course in one call; resumable, skips verified unchanged files |
-
-### Course catalogue & enrolment
-
-| Tool | Description |
-| --- | --- |
-| `search_courses` | Search the visible course catalogue, including courses you are not enrolled in |
-| `get_course_enrolment_methods` | List a course's enrolment methods, availability and instance IDs |
-| `get_self_enrolment_info` | Check a self-enrolment instance and whether it requires a key |
-| `self_enrol_course` | Enrol the current user in a course, with an optional enrolment key |
 
 ### Assignments & deadlines
 
@@ -80,7 +66,7 @@ Go to Claude > Settings > Developer > Edit Config > claude_desktop_config.json t
   "mcpServers": {
     "moodle-mcp": {
       "command": "uvx",
-      "args": ["moodle-mcp"],
+      "args": ["--from", "git+https://github.com/yeyueww/moodle-mcp", "moodle-mcp"],
       "env": {
         "MOODLE_URL": "https://{your-moodle-url}/webservice/rest/server.php",
         "MOODLE_TOKEN": "{your-moodle-token}"
@@ -112,39 +98,7 @@ Restart Claude after changing the config or updating the server, so it picks up 
 | --- | --- | --- |
 | `MOODLE_URL` | yes | Your Moodle REST endpoint, `https://{your-moodle-url}/webservice/rest/server.php` |
 | `MOODLE_TOKEN` | yes | Your Moodle web service token |
-| `MOODLE_MCP_DOWNLOAD_DIR` | no | Default folder for course file downloads (default: `~/Downloads/moodle-mcp`) |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
-
-## Course file downloads
-
-Downloads use Moodle's `/webservice/pluginfile.php` endpoint with token
-authentication, so the token's service must permit file downloads (the
-Moodle mobile web service does).
-
-- Call `list_course_files(courseid)`, then `download_course_file(courseid, moduleid, filename, output_dir)`.
-  For duplicate filenames in folder resources, also pass `filepath` from the listing.
-- `download_course_files(courseid, output_dir)` downloads every file of a course in one call.
-  A `moodle-downloads.json` manifest in the output folder records what was downloaded (without tokens),
-  so repeating the call skips files whose source and local SHA-256 are unchanged and retries the ones that failed.
-  Updated or locally edited files are kept, and the new version is saved next to them.
-- Without `output_dir`, files go to `MOODLE_MCP_DOWNLOAD_DIR/<courseid>`
-  (default `~/Downloads/moodle-mcp/<courseid>`).
-- Existing files are never overwritten. Downloads are streamed, limited to 250 MiB per file and checked against
-  Moodle's file size. Redirects and external file hosts are rejected. Tokens are never returned by these tools.
-- Only files exposed by the course contents API are downloaded: not external links, embedded page/forum
-  attachments or video streams. Files deleted on Moodle are not deleted locally.
-
-## Course catalogue & self enrolment
-
-These tools need the token's service to allow `core_course_search_courses`,
-`core_enrol_get_course_enrolment_methods`, `enrol_self_get_instance_info` and
-`enrol_self_enrol_user` (all part of the Moodle mobile web service).
-
-`self_enrol_course` changes your enrolments, so check `get_course_enrolment_methods`
-first and pass an `instanceid` when a course has several self-enrolment options.
-Moodle's course visibility, enrolment periods, capacity and key requirements still apply.
-Enrolment requests use POST, and keys are never logged or saved. If a request times out,
-check `get_my_courses` before retrying, because the enrolment may already have succeeded.
 
 ## Development
 
