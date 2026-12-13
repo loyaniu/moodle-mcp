@@ -166,8 +166,9 @@ class _Forms(HTMLParser):
             self.links.append(attrs["href"])
         elif self._current is not None and tag in {"input", "button", "select", "textarea"}:
             kind = attrs.get("type", "submit" if tag == "button" else "text").lower()
-            self._current["fields"].append({"tag": tag, "name": attrs.get("name", ""), "type": kind,
-                                            "value": attrs.get("value", ""), "checked": "checked" in attrs})
+            self._current["fields"].append({"tag": tag, "name": attrs.get("name", ""), "id": attrs.get("id", ""),
+                                            "type": kind, "value": attrs.get("value", ""),
+                                            "checked": "checked" in attrs})
 
     def handle_endtag(self, tag):
         if tag == "form":
@@ -193,14 +194,32 @@ def _form_data(form: dict, overrides: dict[str, str]) -> dict[str, str]:
     return data
 
 
+def _is_password(field: dict) -> bool:
+    """A password box, also one whose type="password" is only added later by a script
+    (NTUST's SSO page ships <input name="Password"> with no type)."""
+    if field["type"] == "password":
+        return True
+    named = re.search(r"passw(or)?d|^pwd$", field["name"], re.I) or re.search(r"passw(or)?d", field["id"], re.I)
+    return bool(field["tag"] == "input" and field["type"] == "text" and named)
+
+
 def _login_fields(form: dict) -> tuple[str, str]:
-    password = next(f["name"] for f in form["fields"] if f["type"] == "password" and f["name"])
+    password = next(f["name"] for f in form["fields"] if _is_password(f) and f["name"])
     candidates = [f["name"] for f in form["fields"]
-                  if f["name"] and f["tag"] == "input" and f["type"] in {"text", "email", "tel", "number"}]
+                  if f["name"] and f["tag"] == "input" and f["type"] in {"text", "email", "tel", "number"}
+                  and not _is_password(f) and not re.search(r"captcha", f["name"], re.I)]
     preferred = [n for n in candidates if re.search(r"user|account|login|email|mail|id", n, re.I)]
     if not (preferred or candidates):
         raise LoginError("The login form has no username field")
     return (preferred or candidates)[0], password
+
+
+def _describe_forms(forms: list[dict]) -> str:
+    """Form shapes for error messages: methods, action paths and field names/types, no values."""
+    return "; ".join(
+        f"{f['method']} {urlsplit(f['action']).path or '(same page)'} ["
+        + ", ".join(f"{x['name'] or x['tag']}:{x['type']}" for x in f["fields"]) + "]"
+        for f in forms)
 
 
 def _page_error(html: str) -> str | None:
@@ -263,9 +282,12 @@ def sso_login(site: str, passport: str, ask_username, ask_password, session=None
             return match.group(0)
         page = _Forms()
         page.feed(rsp.text)
-        login = next((f for f in page.forms if any(x["type"] == "password" for x in f["fields"])), None)
-        bridge = next((f for f in page.forms if f["method"] == "POST" and f["fields"]
-                       and all(x["type"] in {"hidden", "submit"} for x in f["fields"])), None)
+        login = next((f for f in page.forms if any(_is_password(x) for x in f["fields"])), None)
+        bridges = [f for f in page.forms if f["method"] == "POST" and f["fields"]
+                   and all(x["type"] in {"hidden", "submit"} for x in f["fields"])]
+        # Prefer the form that posts back to Moodle over any other hidden-only form.
+        bridges.sort(key=lambda f: urlsplit(urljoin(rsp.url, f["action"])).netloc != urlsplit(site).netloc)
+        bridge = bridges[0] if bridges else None
         if login:
             if sent_credentials:
                 raise LoginRejected("Login was rejected: " + (_page_error(rsp.text)
@@ -289,7 +311,8 @@ def sso_login(site: str, passport: str, ask_username, ask_password, session=None
         else:
             where = urlsplit(rsp.url)
             raise LoginError(f"Unexpected page at {where.netloc}{where.path} (HTTP {rsp.status_code}); "
-                             "try the browser method instead")
+                             f"forms seen: {_describe_forms(page.forms) or 'none'}. "
+                             "Try the browser method instead")
     raise LoginError("Login did not finish; try the browser method instead")
 
 
