@@ -58,6 +58,10 @@ class LoginError(RuntimeError):
     pass
 
 
+class LoginRejected(LoginError):
+    """The SSO turned the credentials down (wrong password, CAPTCHA...): do not retry them."""
+
+
 # --------------------------------------------------------------------------- helpers
 
 
@@ -264,7 +268,7 @@ def sso_login(site: str, passport: str, ask_username, ask_password, session=None
                        and all(x["type"] in {"hidden", "submit"} for x in f["fields"])), None)
         if login:
             if sent_credentials:
-                raise LoginError("Login was rejected: " + (_page_error(rsp.text)
+                raise LoginRejected("Login was rejected: " + (_page_error(rsp.text)
                                  or "check the username and password (or the site wants a CAPTCHA)"))
             action = urljoin(rsp.url, login["action"] or rsp.url)
             if not action.startswith("https://") and urlsplit(action).hostname not in LOOPBACK:
@@ -287,6 +291,20 @@ def sso_login(site: str, passport: str, ask_username, ask_password, session=None
             raise LoginError(f"Unexpected page at {where.netloc}{where.path} (HTTP {rsp.status_code}); "
                              "try the browser method instead")
     raise LoginError("Login did not finish; try the browser method instead")
+
+
+def new_passport() -> str:
+    return f"{random.SystemRandom().random() * 1000:.6f}"
+
+
+def login_with_password(site: str, username: str, password: str, path: Path) -> tuple[str, dict]:
+    """Sign in through the SSO without prompting, then verify and save the token."""
+    passport = new_passport()
+    link = sso_login(site, passport, lambda: username, lambda: password, say=lambda *_: None)
+    signature, token = parse_token_link(link)
+    info = verify_token(site, token)
+    save_token(path, site, token, info)
+    return token, info
 
 
 # --------------------------------------------------------------------------- CLI
@@ -322,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             raise LoginError("Pass --site https://your-moodle or set MOODLE_URL")
         site = site_root(source)
         target = Path(args.token_file or getenv(TOKEN_FILE_ENV) or DEFAULT_TOKEN_FILE).expanduser()
-        passport = f"{random.SystemRandom().random() * 1000:.6f}"
+        passport = new_passport()
         if args.sso:
             link = sso_login(site, passport, lambda: input("Username: ").strip(),
                              lambda: getpass.getpass("Password (hidden): "))

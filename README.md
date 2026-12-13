@@ -129,6 +129,22 @@ an account lockout. It cannot get past a CAPTCHA or MFA; use the browser method 
 The server re-reads the token file when it changes, so a new login needs no restart. When the
 token expires, tools answer that it is invalid or expired and ask for `moodle-mcp-login` again.
 
+### Automatic sign-in (optional)
+
+On a server you control, set `MOODLE_SSO_USERNAME` and `MOODLE_SSO_PASSWORD` and moodle-mcp
+signs in by itself, with the same SSO flow as `--sso`, whenever the token is missing or expired.
+The new token goes to `MOODLE_TOKEN_FILE`, whose folder must be writable by the server;
+`MOODLE_TOKEN` is ignored in this mode. To avoid locking the account:
+
+- Only one sign-in runs at a time; calls that hit the expired token together share it.
+- A rejected sign-in (wrong password, a CAPTCHA) is recorded in `login-state.json` next to the
+  token file and never retried with the same credentials, not even after a restart. Changing
+  the username or password allows a new try.
+- Any other failure waits 15 minutes before the next try, and there is at most one sign-in every
+  5 minutes.
+
+The password then lives in the server's environment: keep the env file readable by root only.
+
 ## Configuration
 
 | Variable | Required | Description |
@@ -136,6 +152,8 @@ token expires, tools answer that it is invalid or expired and ask for `moodle-mc
 | `MOODLE_URL` | yes | Your Moodle REST endpoint, `https://{your-moodle-url}/webservice/rest/server.php` |
 | `MOODLE_TOKEN` | one of these | Your Moodle web service token |
 | `MOODLE_TOKEN_FILE` | one of these | The token file `moodle-mcp-login` writes (default `~/.config/moodle-mcp/token.json`). Used when `MOODLE_TOKEN` is not set |
+| `MOODLE_SSO_USERNAME` | no | With `MOODLE_SSO_PASSWORD`, turns on automatic sign-in (see above) |
+| `MOODLE_SSO_PASSWORD` | no | The SSO password for automatic sign-in |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
 
 Requests send the token in the POST body, not the URL, so it stays out of proxy and access logs.

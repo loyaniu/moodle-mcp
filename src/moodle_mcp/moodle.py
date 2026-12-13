@@ -6,6 +6,7 @@ import requests
 from glom import delete
 from mcp.server.mcpserver.exceptions import ToolError
 
+from . import autologin
 from .logger import logger
 from .utils import getenv
 
@@ -13,6 +14,7 @@ MOODLE_URL = getenv("MOODLE_URL")
 TOKEN_FILE_ENV = "MOODLE_TOKEN_FILE"
 DEFAULT_TOKEN_FILE = Path.home() / ".config" / "moodle-mcp" / "token.json"
 LOGIN_HINT = "Run moodle-mcp-login to get a new token."
+INVALID_TOKEN_CODES = {"invalidtoken", "invalidtokenexpired"}
 
 _token_cache: tuple[str, float, str] | None = None
 
@@ -38,9 +40,10 @@ def get_token() -> str:
     """The web service token: MOODLE_TOKEN, else the file moodle-mcp-login writes.
 
     The file is re-read when it changes, so a new login takes effect without a restart.
+    With automatic sign-in on, only the file is used, since that is where new tokens go.
     """
     global _token_cache
-    token = getenv("MOODLE_TOKEN")
+    token = None if autologin.enabled() else getenv("MOODLE_TOKEN")
     if token:
         return token
     path = token_file()
@@ -128,11 +131,38 @@ def format_moodle_array_params(key: str, values: list) -> dict:
     return {f"{key}[{i}]": v for i, v in enumerate(values)}
 
 
+def _current_token() -> str:
+    try:
+        return get_token()
+    except MoodleAPIError as e:
+        if e.error_code == "no_token" and autologin.enabled():
+            return autologin.refresh(None)
+        raise
+
+
 def get_moodle_api_data(
     function: APIFunction, params: dict = None, use_original_data=True
 ):
+    token = _current_token()
+    try:
+        data = _call(function, params, token)
+    except MoodleAPIError as e:
+        if e.error_code not in INVALID_TOKEN_CODES or not autologin.enabled():
+            raise
+        data = _call(function, params, autologin.refresh(token))
+
+    if use_original_data:
+        return data
+
+    for field_path in DELETE_FIELDS.get(function, []):
+        delete(data, field_path, ignore_missing=True)
+
+    return data
+
+
+def _call(function: APIFunction, params: dict | None, token: str):
     query = {"wsfunction": function.value, "moodlewsrestformat": "json"}
-    form = {"wstoken": get_token()}
+    form = {"wstoken": token}
     if params:
         form.update(params)
 
@@ -165,14 +195,8 @@ def get_moodle_api_data(
         error_msg = data.get("message", "Unknown Moodle API error")
         error_code = data.get("errorcode", "unknown")
         logger.error(f"Moodle API error: [{error_code}] {error_msg}")
-        if error_code in {"invalidtoken", "invalidtokenexpired"}:
+        if error_code in INVALID_TOKEN_CODES:
             error_msg = f"The Moodle token is invalid or has expired. {LOGIN_HINT}"
         raise MoodleAPIError(error_code, error_msg, function.value)
-
-    if use_original_data:
-        return data
-
-    for field_path in DELETE_FIELDS.get(function, []):
-        delete(data, field_path, ignore_missing=True)
 
     return data

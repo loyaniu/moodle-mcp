@@ -304,3 +304,128 @@ def test_rest_calls_post_the_token_and_explain_expiry(monkeypatch):
     params, data, kwargs = calls[0]
     assert "wstoken" not in params and data["wstoken"] == "secret-token"
     assert kwargs["allow_redirects"] is False
+
+
+# --------------------------------------------------------------------------- automatic sign-in
+
+from moodle_mcp import autologin  # noqa: E402
+
+
+@pytest.fixture
+def auto(fake, tmp_path, monkeypatch):
+    token_path = tmp_path / "state" / "token.json"
+    monkeypatch.setenv(autologin.USERNAME_ENV, "b11300000")
+    monkeypatch.setenv(autologin.PASSWORD_ENV, "correct horse")
+    monkeypatch.setenv(moodle.TOKEN_FILE_ENV, str(token_path))
+    monkeypatch.setenv("MOODLE_TOKEN", "ignored-when-auto-login-is-on")
+    monkeypatch.setattr(moodle, "MOODLE_URL", fake.site + "/webservice/rest/server.php")
+    monkeypatch.setattr(moodle, "_token_cache", None)
+    autologin._reset()
+    yield token_path
+    autologin._reset()
+
+
+def site_info():
+    return moodle.get_moodle_api_data(moodle.APIFunction.core_webservice_get_site_info)
+
+
+def write_token(path, token):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"token": token}))
+    os.utime(path, (time_counter(), time_counter()))
+
+
+_tick = [1_000_000]
+
+
+def time_counter():
+    _tick[0] += 10
+    return _tick[0]
+
+
+def test_auto_login_when_there_is_no_token_yet(fake, auto):
+    assert site_info()["userid"] == 42
+    assert json.loads(auto.read_text())["token"] == TOKEN
+    assert len(fake.sso_posts) == 1
+
+
+def test_auto_login_replaces_an_expired_token(fake, auto):
+    write_token(auto, "expired-token")
+    assert site_info()["userid"] == 42
+    assert json.loads(auto.read_text())["token"] == TOKEN
+    assert site_info()["userid"] == 42  # the new token keeps working, no second sign-in
+    assert len(fake.sso_posts) == 1
+
+
+def test_concurrent_calls_share_one_sign_in(fake, auto):
+    write_token(auto, "expired-token")
+    barrier, results, errors = threading.Barrier(6), [], []
+
+    def call():
+        barrier.wait()
+        try:
+            results.append(site_info()["userid"])
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=call) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and results == [42] * 6
+    assert len(fake.sso_posts) == 1
+
+
+def test_rejected_password_is_never_retried_even_after_a_restart(fake, auto, monkeypatch):
+    monkeypatch.setenv(autologin.PASSWORD_ENV, "wrong")
+    for _ in range(3):
+        with pytest.raises(moodle.MoodleAPIError, match="rejected") as caught:
+            site_info()
+        assert caught.value.error_code == "login_rejected"
+    autologin._reset()  # like a service restart
+    with pytest.raises(moodle.MoodleAPIError, match="not retried"):
+        site_info()
+    assert len(fake.sso_posts) == 1
+    assert "wrong" not in auto.with_name(autologin.STATE_FILE).read_text()
+
+    monkeypatch.setenv(autologin.PASSWORD_ENV, "correct horse")  # fixed password: tried again
+    assert site_info()["userid"] == 42
+    assert len(fake.sso_posts) == 2
+    assert not auto.with_name(autologin.STATE_FILE).exists()
+
+
+def test_other_failures_wait_before_the_next_try(auto, monkeypatch):
+    calls, clock = [], [5000.0]
+    monkeypatch.setattr(autologin.time, "monotonic", lambda: clock[0])
+
+    def failing(*args):
+        calls.append(args[1])
+        raise login.LoginError("Network error during login (ConnectionError)")
+
+    monkeypatch.setattr(login, "login_with_password", failing)
+    for _ in range(3):
+        with pytest.raises(moodle.MoodleAPIError, match="Network error"):
+            site_info()
+    assert len(calls) == 1
+    clock[0] += autologin.RETRY_AFTER + 1
+    with pytest.raises(moodle.MoodleAPIError):
+        site_info()
+    assert len(calls) == 2
+
+
+def test_a_token_that_still_fails_does_not_cause_a_sign_in_loop(auto, monkeypatch):
+    calls = []
+    write_token(auto, "expired-token")
+
+    def still_bad(*args):
+        calls.append(1)
+        return "still-bad-token", {"username": "b11300000"}
+
+    monkeypatch.setattr(login, "login_with_password", still_bad)
+    with pytest.raises(moodle.MoodleAPIError, match="invalid or has expired"):
+        site_info()
+    with pytest.raises(moodle.MoodleAPIError, match="mobile web service") as caught:
+        site_info()
+    assert caught.value.error_code == "login_too_soon"
+    assert len(calls) == 1
