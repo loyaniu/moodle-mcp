@@ -32,6 +32,7 @@ class Fake:
         self.sso_posts: list[dict] = []
         self.moodle_login_posts = 0
         self.redirect_mode = False  # Android-style 303 to moodlemobile:// instead of the iOS page
+        self.page_style = "generic"  # or "ntust": the real NTUST SSO form, Password without a type
 
     @property
     def site(self):
@@ -124,6 +125,8 @@ def handler(fake: Fake, role: str):
 
         # ---- SSO
         def login_page(self, return_url, error=""):
+            if fake.page_style == "ntust":
+                return self.ntust_login_page(return_url, error)
             anti = secrets.token_hex(8)
             fields = "".join(f'<input type="hidden" name="{n}" value="">' for n in
                              ["captcha", "cf-turnstile-response", "h-captcha-response", "g-recaptcha-response"])
@@ -144,11 +147,33 @@ def handler(fake: Fake, role: str):
               </form></body></html>"""
             self.send(200, body, headers={"Set-Cookie": f"Antiforgery={anti}; Path=/; HttpOnly"})
 
+        def ntust_login_page(self, return_url, error=""):
+            # Same fields, types and order as https://ssoam2.ntust.edu.tw/account/login (Dec 2026):
+            # the Password input has no type attribute; a script adds type="password" later.
+            anti = secrets.token_hex(8)
+            message = f'<div class="text-danger validation-summary-errors">{error}</div>' if error else ""
+            body = f"""<html><body><button>中文</button><button>English</button>{message}
+              <form id="loginForm" action="/" method="post">
+                <input name="__RequestVerificationToken" type="hidden" value="{anti}" />
+                <input id="Username" name="Username" type="text" />
+                <input id="Password" name="Password" />
+                <div style="display:none"><input id="captcha" name="captcha" type="text" /></div>
+                <div class="cf-turnstile"><input id="cf-turnstile-response" name="cf-turnstile-response" type="hidden" /></div>
+                <div class="h-captcha"><input name="h-captcha-response" type="hidden" /></div>
+                <input id="g-recaptcha-response" name="g-recaptcha-response" type="hidden" />
+                <button id="loginButton" type="submit">登入</button>
+                <input name="ClientId" type="hidden" />
+                <input id="ReturnUrl" name="ReturnUrl" type="hidden" value="{return_url}" />
+                <input id="Uri" name="Uri" type="hidden" />
+              </form>
+              <script>document.getElementById("Password").type = "password";</script></body></html>"""
+            self.send(200, body, headers={"Set-Cookie": f"Antiforgery={anti}; Path=/; HttpOnly"})
+
         def sso_get(self):
             url = urlsplit(self.path)
             if url.path == "/connect/authorize":
-                return self.send(302, headers={"Location": "/Account/Login?ReturnUrl=" + quote(self.path, safe="")})
-            if url.path == "/Account/Login":
+                return self.send(302, headers={"Location": "/account/login?ReturnUrl=" + quote(self.path, safe="")})
+            if url.path.lower() == "/account/login":
                 return self.login_page(parse_qs(url.query)["ReturnUrl"][0])
             if url.path == "/connect/authorize/callback":
                 query = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -166,6 +191,8 @@ def handler(fake: Fake, role: str):
             self.send(404, "not found")
 
         def sso_post(self):
+            if urlsplit(self.path).path not in {"/", "/Account/Login"}:
+                return self.send(404, "not found")
             form = self.form()
             fake.sso_posts.append(form)
             if form.get("__RequestVerificationToken") != self.cookies().get("Antiforgery"):
@@ -205,6 +232,31 @@ def test_sso_login_returns_a_signed_token(fake, redirect_mode):
     sent = fake.sso_posts[0]
     assert sent["button"] == "login" and "RememberLogin" not in sent and sent["ClientId"] == "moodle"
     assert fake.moodle_login_posts == 0  # never posts a password to Moodle itself
+
+
+def test_sso_login_with_the_real_ntust_login_form(fake):
+    fake.page_style = "ntust"
+    _, token = login.parse_token_link(sso(fake))
+    assert token == TOKEN
+    sent = fake.sso_posts[0]
+    assert set(sent) == {"__RequestVerificationToken", "Username", "Password", "captcha", "cf-turnstile-response",
+                         "h-captcha-response", "g-recaptcha-response", "ClientId", "ReturnUrl", "Uri"}
+    assert sent["Username"] == "b11300000" and sent["Password"] == "correct horse" and sent["captcha"] == ""
+
+
+def test_ntust_wrong_password_is_reported(fake):
+    fake.page_style = "ntust"
+    with pytest.raises(login.LoginRejected, match="帳號或密碼錯誤"):
+        sso(fake, password="wrong")
+    assert len(fake.sso_posts) == 1
+
+
+def test_unexpected_pages_describe_their_forms_without_values():
+    page = login._Forms()
+    page.feed('<form method="post" action="/x?secret=1"><input name="a" value="v1"><input name="b" type="hidden" value="v2"></form>')
+    described = login._describe_forms(page.forms)
+    assert described == "POST /x [a:text, b:hidden]"
+    assert "v1" not in described and "secret" not in described
 
 
 def test_wrong_password_is_reported_once_without_retrying(fake):
