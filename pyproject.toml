@@ -7,7 +7,11 @@ requires-python = ">=3.10"
 dependencies = [
     "glom>=24.11.0",
     "mcp[cli]>=2.3.0,<3",
+    "pillow>=10",
+    "pypdf>=5",
+    "python-docx>=1.1",
     "python-dotenv>=1.1.0",
+    "python-pptx>=1.0",
     "requests>=2.32.3",
 ]
 

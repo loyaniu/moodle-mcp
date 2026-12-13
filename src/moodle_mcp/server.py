@@ -1,9 +1,35 @@
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.types import ToolAnnotations
 
 from . import api
+from . import files
 from .logger import logger
 
 mcp = MCPServer("moodle-mcp", dependencies=["glom", "requests"])
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+def list_course_files(courseid: int) -> list[files.CourseFile]:
+    """List a course's files with module IDs, names, paths, types, sizes and dates, without tokens.
+
+    readable is true when read_course_file can return the file's contents.
+    """
+    return files.list_course_files(courseid)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
+                     filepath: str | None = None, pages: str | None = None,
+                     offset: int = 0, max_chars: int = files.DEFAULT_MAX_CHARS) -> list[str | Image]:
+    """Read a course file's contents: text from PDF, .docx, .pptx, plain text and source code; images as images.
+
+    Use list_course_files to find moduleid and filename; pass filepath when a folder has
+    duplicate names. For PDFs and slides, pages selects pages or slides ("3", "2-5", "1,4,7-",
+    1-based). For other text, offset is the character to start from. max_chars caps the
+    text returned (default 60000, at most 140000); the header says how to get the rest.
+    Nothing is saved to disk. Scanned PDFs have no text to extract. Limit 25 MiB per file.
+    """
+    return files.read_course_file(courseid, moduleid, filename, filepath, pages, offset, max_chars)
 
 
 @mcp.tool()

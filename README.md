@@ -5,7 +5,8 @@
 > A Model Context Protocol (MCP) server implementation that provides capabilities to interact with Moodle LMS.
 
 This is a fork of [loyaniu/moodle-mcp](https://github.com/loyaniu/moodle-mcp) without the course
-catalogue / self-enrolment tools and the course file download tools.
+catalogue / self-enrolment tools. Instead of downloading course files to disk, it reads them and
+returns their contents, so it also works as a remote MCP server.
 
 ## Features
 
@@ -20,6 +21,13 @@ The server exposes the following tools.
 | `search_course_materials` | Search across all course materials by query string |
 | `get_course_announcements` | Get announcements from course news forums, optionally filtered by course ID |
 | `get_recent_activity` | Get recent activity and updates across courses since a given time |
+
+### Course files
+
+| Tool | Description |
+| --- | --- |
+| `list_course_files` | List a course's files with module IDs, names, types, sizes and dates; `readable` marks the ones `read_course_file` can open |
+| `read_course_file` | Return a file's text (PDF, .docx, .pptx, plain text, source code) or the image itself, without saving anything to disk |
 
 ### Assignments & deadlines
 
@@ -99,6 +107,21 @@ Restart Claude after changing the config or updating the server, so it picks up 
 | `MOODLE_URL` | yes | Your Moodle REST endpoint, `https://{your-moodle-url}/webservice/rest/server.php` |
 | `MOODLE_TOKEN` | yes | Your Moodle web service token |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
+
+## Reading course files
+
+`read_course_file` fetches a file from Moodle's `/webservice/pluginfile.php` into memory with token
+authentication (the Moodle mobile web service allows this) and returns its contents. Nothing is
+written to disk.
+
+- PDFs and slides: pick pages with `pages`, 1-based, such as `3`, `2-5` or `1,4,7-`. Other text: start
+  from a character with `offset`. `max_chars` defaults to 60,000 (at most 140,000), and the result
+  header says how to fetch the rest.
+- Text files are decoded as UTF-8, then Big5 (cp950) and GB18030.
+- Images are resized to at most 1568 px on the long edge and 1 MiB.
+- Limits: 25 MiB per file and 60 seconds to fetch it. Redirects and files on other hosts are refused,
+  and tokens are never returned.
+- Not supported: scanned PDFs without a text layer, legacy `.doc`/`.ppt`, spreadsheets and archives.
 
 ## Development
 
