@@ -12,10 +12,11 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from mcp.server.mcpserver import Image
+from mcp.server.mcpserver.exceptions import ToolError
 import requests
 from typing_extensions import TypedDict
 
-from .moodle import APIFunction, MOODLE_TOKEN, MOODLE_URL, get_moodle_api_data
+from .moodle import APIFunction, MOODLE_URL, get_moodle_api_data, get_token
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 # Cloudflare and other proxies cut requests off at about 100 seconds; leave room to parse.
@@ -43,6 +44,10 @@ TEXT_NAMES = {"makefile", "dockerfile", "readme", "license"}
 TEXT_ENCODINGS = ("utf-8-sig", "cp950", "big5hkscs", "gb18030")
 
 
+class FileReadError(ToolError):
+    """An expected failure; as a ToolError its message reaches the model."""
+
+
 class CourseFile(TypedDict):
     moduleid: int
     module: str
@@ -57,7 +62,7 @@ class CourseFile(TypedDict):
 
 def _files(courseid: int):
     if courseid <= 0:
-        raise ValueError("courseid must be positive")
+        raise FileReadError("courseid must be positive")
     sections = get_moodle_api_data(APIFunction.core_course_get_contents,
                                   params={"courseid": courseid})
     for section in sections:
@@ -95,55 +100,58 @@ def _kind(metadata: dict) -> str | None:
     return None
 
 
-def _authenticated_url(fileurl: str) -> str:
+def _file_url(fileurl: str) -> str:
+    """Check that a file URL is on this Moodle site, and drop any token from it."""
     base, target = urlsplit(MOODLE_URL), urlsplit(fileurl)
     prefix = base.path.split("/webservice/", 1)[0]
     endpoint = prefix + "/webservice/pluginfile.php"
     if (target.scheme, target.netloc) != (base.scheme, base.netloc) or not (
         target.path == endpoint or target.path.startswith(endpoint + "/")
     ):
-        raise ValueError("Only this Moodle site's webservice/pluginfile.php files are supported")
+        raise FileReadError("Only this Moodle site's webservice/pluginfile.php files are supported")
     query = [(k, v) for k, v in parse_qsl(target.query, keep_blank_values=True)
              if k.lower() not in {"token", "wstoken"}]
-    query.append(("token", MOODLE_TOKEN))
     return urlunsplit((target.scheme, target.netloc, target.path, urlencode(query), ""))
 
 
 def _fetch(metadata: dict, fileurl: str) -> bytes:
     """Fetch a course file into memory with size, time and content checks."""
     if metadata["filesize"] and metadata["filesize"] > MAX_FILE_BYTES:
-        raise ValueError(f"File is larger than the {MAX_FILE_BYTES // (1024 * 1024)} MiB read limit")
-    url = _authenticated_url(fileurl)
+        raise FileReadError(f"File is larger than the {MAX_FILE_BYTES // (1024 * 1024)} MiB read limit")
+    url = _file_url(fileurl)
+    token = get_token()
     started = time.monotonic()
     try:
-        # Never forward a Moodle token through redirects to login pages or other sites.
-        with requests.get(url, stream=True, timeout=(15, 30), allow_redirects=False) as response:
+        # The token goes in the POST body, which Moodle reads like the query string, so it
+        # stays out of URLs and logs. Redirects are not followed: they could resend it.
+        with requests.post(url, data={"token": token}, stream=True, timeout=(15, 30),
+                           allow_redirects=False) as response:
             if response.status_code != 200:
-                raise RuntimeError(f"Moodle file request returned HTTP {response.status_code}")
+                raise FileReadError(f"Moodle file request returned HTTP {response.status_code}")
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
             if content_type == "text/html" and not metadata["filename"].lower().endswith((".html", ".htm")):
-                raise RuntimeError("Moodle returned an HTML page instead of the requested file")
+                raise FileReadError("Moodle returned an HTML page instead of the requested file")
             chunks, size = [], 0
             for chunk in response.iter_content(chunk_size=65536):
                 if not chunk:
                     continue
                 size += len(chunk)
                 if size > MAX_FILE_BYTES:
-                    raise ValueError(f"File is larger than the {MAX_FILE_BYTES // (1024 * 1024)} MiB read limit")
+                    raise FileReadError(f"File is larger than the {MAX_FILE_BYTES // (1024 * 1024)} MiB read limit")
                 if time.monotonic() - started > FETCH_DEADLINE_SECONDS:
-                    raise RuntimeError("Fetching the file from Moodle took too long")
+                    raise FileReadError("Fetching the file from Moodle took too long")
                 chunks.append(chunk)
     except requests.RequestException:
         # Request exceptions may contain token-bearing URLs.
-        raise RuntimeError("Fetching the file from Moodle failed due to a network error") from None
+        raise FileReadError("Fetching the file from Moodle failed due to a network error") from None
     data = b"".join(chunks)
     if content_type in {"application/json", "text/json"} and data.lstrip().startswith(b"{") \
             and (b'"errorcode"' in data[:2000] or b'"exception"' in data[:2000]):
-        raise RuntimeError("Moodle rejected the file request; check file access and service download permission")
+        raise FileReadError("Moodle rejected the file request; check file access and service download permission")
     if not data:
-        raise RuntimeError("Moodle returned an empty file")
+        raise FileReadError("Moodle returned an empty file")
     if metadata["filesize"] and len(data) != metadata["filesize"]:
-        raise RuntimeError("Fetched size does not match Moodle file metadata")
+        raise FileReadError("Fetched size does not match Moodle file metadata")
     return data
 
 
@@ -156,14 +164,14 @@ def _parse_pages(pages: str | None, total: int) -> list[int]:
         part = part.strip()
         match = re.fullmatch(r"(\d+)\s*(?:-\s*(\d+)?)?", part)
         if not match:
-            raise ValueError(f"Invalid page range {part!r}; use forms like 3, 2-5 or 1,4,7-9")
+            raise FileReadError(f"Invalid page range {part!r}; use forms like 3, 2-5 or 1,4,7-9")
         start = int(match.group(1))
         end = int(match.group(2)) if match.group(2) else (total if "-" in part else start)
         if start < 1 or end < start:
-            raise ValueError(f"Invalid page range {part!r}")
+            raise FileReadError(f"Invalid page range {part!r}")
         selected.extend(i - 1 for i in range(start, min(end, total) + 1) if i - 1 not in selected)
     if not selected:
-        raise ValueError(f"No pages in range {pages!r}; the file has {total} page(s)")
+        raise FileReadError(f"No pages in range {pages!r}; the file has {total} page(s)")
     return selected
 
 
@@ -190,7 +198,7 @@ def _read_pdf(data: bytes, pages: str | None, max_chars: int):
 
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted and not reader.decrypt(""):
-        raise ValueError("The PDF is password protected")
+        raise FileReadError("The PDF is password protected")
     total = len(reader.pages)
     indexes = _parse_pages(pages, total)
     text, shown, next_page = _collect_pages(
@@ -277,7 +285,7 @@ def _image(data: bytes) -> Image:
         picture = PILImage.open(io.BytesIO(data))
         picture.load()
     except (PILImage.DecompressionBombError, OSError) as e:
-        raise ValueError(f"Cannot read the image: {type(e).__name__}") from None
+        raise FileReadError(f"Cannot read the image: {type(e).__name__}") from None
     source_format = (picture.format or "").upper()
     if (len(data) <= IMAGE_MAX_BYTES and max(picture.size) <= IMAGE_MAX_EDGE
             and source_format in {"PNG", "JPEG", "GIF", "WEBP"}):
@@ -318,15 +326,25 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
                and (filename is None or meta["filename"] == filename)
                and (filepath is None or meta["filepath"] == filepath)]
     if len(matches) != 1:
-        raise ValueError("File not found or ambiguous; use list_course_files and specify filename/filepath")
+        raise FileReadError("File not found or ambiguous; use list_course_files and specify filename/filepath")
     metadata, fileurl = matches[0]
     kind = _kind(metadata)
     if kind is None:
-        raise ValueError(f"Cannot read {metadata['filename']!r}: supported types are PDF, .docx, .pptx, "
+        raise FileReadError(f"Cannot read {metadata['filename']!r}: supported types are PDF, .docx, .pptx, "
                          "images and plain text or source code (not .doc, .ppt, spreadsheets or archives)")
     max_chars = max(1000, min(int(max_chars), MAX_CHARS_LIMIT))
     data = _fetch(metadata, fileurl)
 
+    try:
+        return _render(courseid, metadata, kind, data, pages, offset, max_chars)
+    except FileReadError:
+        raise
+    except Exception as e:  # a malformed or unusual file the parser cannot handle
+        raise FileReadError(f"Could not read {metadata['filename']!r} as {kind}: {type(e).__name__}") from None
+
+
+def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | None,
+            offset: int, max_chars: int) -> list[str | Image]:
     if kind == "image":
         return [_header(courseid, metadata), _image(data)]
 
@@ -342,7 +360,7 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
     full = _docx_text(data) if kind == "docx" else _decode_text(data)
     offset = max(0, int(offset))
     if offset and offset >= len(full):
-        raise ValueError(f"offset {offset} is past the end of the text ({len(full)} characters)")
+        raise FileReadError(f"offset {offset} is past the end of the text ({len(full)} characters)")
     text = full[offset:offset + max_chars]
     end = offset + len(text)
     extra = f"Characters {offset}-{end} of {len(full)}."

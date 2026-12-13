@@ -86,7 +86,7 @@ def response(body: bytes, content_type="application/octet-stream", status=200):
 
 class FileToolTests(unittest.TestCase):
     def setUp(self):
-        for name, value in [("MOODLE_URL", MOODLE_URL), ("MOODLE_TOKEN", TOKEN)]:
+        for name, value in [("MOODLE_URL", MOODLE_URL), ("get_token", lambda: TOKEN)]:
             patcher = patch.object(files, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -102,10 +102,11 @@ class FileToolTests(unittest.TestCase):
 
     def read(self, filename, data, mimetype="", rsp=None, **kwargs):
         with patch.object(files, "get_moodle_api_data", return_value=self.contents(filename, data, mimetype)):
-            with patch.object(files.requests, "get", return_value=rsp or response(data)) as get:
+            with patch.object(files.requests, "post", return_value=rsp or response(data)) as post:
                 result = files.read_course_file(42, 7, **kwargs)
-                self.assertFalse(get.call_args.kwargs["allow_redirects"])
-                self.assertIn(f"token={TOKEN}", get.call_args.args[0])
+                self.assertFalse(post.call_args.kwargs["allow_redirects"])
+                self.assertEqual(post.call_args.kwargs["data"], {"token": TOKEN})
+                self.assertNotIn(TOKEN, post.call_args.args[0])
                 return result
 
     def test_list_marks_readable_files_and_hides_urls(self):
@@ -186,14 +187,14 @@ class FileToolTests(unittest.TestCase):
                  response(data[:-10])]
         for rsp in cases:
             with self.subTest(rsp=rsp):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(files.FileReadError):
                     self.read("notes.pdf", data, "application/pdf", rsp=rsp)
 
     def test_network_errors_do_not_leak_the_token(self):
         error = requests.ConnectionError(f"failed https://moodle.example/...?token={TOKEN}")
         with patch.object(files, "get_moodle_api_data", return_value=self.contents("a.pdf")):
-            with patch.object(files.requests, "get", side_effect=error):
-                with self.assertRaises(RuntimeError) as caught:
+            with patch.object(files.requests, "post", side_effect=error):
+                with self.assertRaises(files.FileReadError) as caught:
                     files.read_course_file(42, 7)
         self.assertNotIn(TOKEN, str(caught.exception))
         self.assertIsNone(caught.exception.__cause__)
@@ -204,10 +205,10 @@ class FileToolTests(unittest.TestCase):
         for sections in [foreign, huge, self.contents("code.zip")]:
             with self.subTest(sections=sections):
                 with patch.object(files, "get_moodle_api_data", return_value=sections):
-                    with patch.object(files.requests, "get") as get:
-                        with self.assertRaises(ValueError):
+                    with patch.object(files.requests, "post") as post:
+                        with self.assertRaises(files.FileReadError):
                             files.read_course_file(42, 7)
-                        get.assert_not_called()
+                        post.assert_not_called()
 
     def test_page_ranges(self):
         self.assertEqual(files._parse_pages("1,4,7-", 8), [0, 3, 6, 7])
@@ -215,9 +216,14 @@ class FileToolTests(unittest.TestCase):
         self.assertEqual(files._parse_pages(None, 3), [0, 1, 2])
         for bad in ["a", "0", "3-1", "9"]:
             with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(files.FileReadError):
                     files._parse_pages(bad, 3)
         self.assertEqual(files._ranges([0, 1, 2, 5]), "1-3, 6")
+
+    def test_malformed_files_give_a_readable_error(self):
+        with self.assertRaises(files.FileReadError) as caught:
+            self.read("broken.pdf", b"%PDF-1.4 not really a pdf", "application/pdf")
+        self.assertIn("broken.pdf", str(caught.exception))
 
 
 if __name__ == "__main__":

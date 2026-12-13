@@ -94,19 +94,51 @@ Restart Claude after changing the config or updating the server, so it picks up 
 
 ## Authentication
 
-### Getting your Moodle token
+moodle-mcp needs a Moodle web service token for the `Moodle mobile web service`.
+
+### If your site has a token page
 
 1. Navigate to your Moodle token management page `https://{your-moodle-url}/user/managetoken.php`
 2. Use the token with `Moodle mobile web service` in the `Service` column
 3. Add this token to your `.env` file, or to the `env` block of your Claude config
+
+### If it does not (SSO-only sites): `moodle-mcp-login`
+
+Many SSO/OIDC sites hide the token page, and sending a password to `/login/token.php` can lock
+your account there. `moodle-mcp-login` gets the token the way the Moodle app does: it opens
+`/admin/tool/mobile/launch.php`, you sign in through the site's normal login, and Moodle answers
+with `moodlemobile://token=...`. The token is checked and saved, with mode 600, to
+`MOODLE_TOKEN_FILE` (default `~/.config/moodle-mcp/token.json`). The private token that comes
+with it, which can open a web session, is not saved.
+
+```sh
+# Browser (any login, MFA included): open the printed link, sign in, then paste the
+# moodlemobile://token=... link from the browser console (F12 > Console).
+moodle-mcp-login --site https://{your-moodle-url}
+
+# Or sign in from the terminal: fills in the SSO login form like a browser would.
+# The password is typed at a hidden prompt, used once and never saved.
+moodle-mcp-login --site https://{your-moodle-url} --sso
+```
+
+`--sso` follows the redirects to the SSO page, submits its login form and the OIDC form that
+posts back to Moodle. It only sends the password over https, never re-sends it to another host
+on a redirect, and tries once: a wrong password is reported, not retried, so it does not add to
+an account lockout. It cannot get past a CAPTCHA or MFA; use the browser method then.
+
+The server re-reads the token file when it changes, so a new login needs no restart. When the
+token expires, tools answer that it is invalid or expired and ask for `moodle-mcp-login` again.
 
 ## Configuration
 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `MOODLE_URL` | yes | Your Moodle REST endpoint, `https://{your-moodle-url}/webservice/rest/server.php` |
-| `MOODLE_TOKEN` | yes | Your Moodle web service token |
+| `MOODLE_TOKEN` | one of these | Your Moodle web service token |
+| `MOODLE_TOKEN_FILE` | one of these | The token file `moodle-mcp-login` writes (default `~/.config/moodle-mcp/token.json`). Used when `MOODLE_TOKEN` is not set |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
+
+Requests send the token in the POST body, not the URL, so it stays out of proxy and access logs.
 
 ## Reading course files
 

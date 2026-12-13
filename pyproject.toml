@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 moodle-mcp = "moodle_mcp.server:main"
+moodle-mcp-login = "moodle_mcp.login:main"
 
 [project.urls]
 Homepage = "https://github.com/loyaniu/moodle-mcp"
