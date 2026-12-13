@@ -1,17 +1,29 @@
 from enum import Enum
+import json
+from pathlib import Path
 
 import requests
 from glom import delete
+from mcp.server.mcpserver.exceptions import ToolError
 
+from . import autologin
 from .logger import logger
 from .utils import getenv
 
 MOODLE_URL = getenv("MOODLE_URL")
-MOODLE_TOKEN = getenv("MOODLE_TOKEN")
+TOKEN_FILE_ENV = "MOODLE_TOKEN_FILE"
+DEFAULT_TOKEN_FILE = Path.home() / ".config" / "moodle-mcp" / "token.json"
+LOGIN_HINT = "Run moodle-mcp-login to get a new token."
+INVALID_TOKEN_CODES = {"invalidtoken", "invalidtokenexpired"}
+
+_token_cache: tuple[str, float, str] | None = None
 
 
-class MoodleAPIError(Exception):
-    """Raised when the Moodle API returns an error response."""
+class MoodleAPIError(ToolError):
+    """Raised when the Moodle API returns an error response.
+
+    A ToolError, so its message reaches the model; other exceptions are masked by the SDK.
+    """
 
     def __init__(self, error_code: str, message: str, function: str):
         self.error_code = error_code
@@ -20,16 +32,43 @@ class MoodleAPIError(Exception):
         super().__init__(f"Moodle API error [{error_code}] in {function}: {message}")
 
 
+def token_file() -> Path:
+    return Path(getenv(TOKEN_FILE_ENV) or DEFAULT_TOKEN_FILE).expanduser()
+
+
+def get_token() -> str:
+    """The web service token: MOODLE_TOKEN, else the file moodle-mcp-login writes.
+
+    The file is re-read when it changes, so a new login takes effect without a restart.
+    With automatic sign-in on, only the file is used, since that is where new tokens go.
+    """
+    global _token_cache
+    token = None if autologin.enabled() else getenv("MOODLE_TOKEN")
+    if token:
+        return token
+    path = token_file()
+    try:
+        mtime = path.stat().st_mtime
+        if _token_cache and _token_cache[0] == str(path) and _token_cache[1] == mtime:
+            return _token_cache[2]
+        token = json.loads(path.read_text(encoding="utf-8")).get("token", "")
+    except FileNotFoundError:
+        raise MoodleAPIError("no_token", f"No Moodle token: set MOODLE_TOKEN or {TOKEN_FILE_ENV}. "
+                             + LOGIN_HINT, "") from None
+    except (OSError, ValueError, AttributeError):
+        raise MoodleAPIError("no_token", f"Cannot read the token file {path}. " + LOGIN_HINT, "") from None
+    if not token:
+        raise MoodleAPIError("no_token", f"The token file {path} has no token. " + LOGIN_HINT, "")
+    _token_cache = (str(path), mtime, token)
+    return token
+
+
 class APIFunction(Enum):
     core_calendar_get_calendar_upcoming_view = (
         "core_calendar_get_calendar_upcoming_view"
     )
     core_webservice_get_site_info = "core_webservice_get_site_info"
     core_enrol_get_users_courses = "core_enrol_get_users_courses"
-    core_course_search_courses = "core_course_search_courses"
-    core_enrol_get_course_enrolment_methods = "core_enrol_get_course_enrolment_methods"
-    enrol_self_get_instance_info = "enrol_self_get_instance_info"
-    enrol_self_enrol_user = "enrol_self_enrol_user"
     core_course_get_contents = "core_course_get_contents"
     mod_assign_get_assignments = "mod_assign_get_assignments"
     mod_assign_get_submission_status = "mod_assign_get_submission_status"
@@ -92,16 +131,40 @@ def format_moodle_array_params(key: str, values: list) -> dict:
     return {f"{key}[{i}]": v for i, v in enumerate(values)}
 
 
+def _current_token() -> str:
+    try:
+        return get_token()
+    except MoodleAPIError as e:
+        if e.error_code == "no_token" and autologin.enabled():
+            return autologin.refresh(None)
+        raise
+
+
 def get_moodle_api_data(
     function: APIFunction, params: dict = None, use_original_data=True
 ):
-    request_params = {
-        "wstoken": MOODLE_TOKEN,
-        "wsfunction": function.value,
-        "moodlewsrestformat": "json",
-    }
+    token = _current_token()
+    try:
+        data = _call(function, params, token)
+    except MoodleAPIError as e:
+        if e.error_code not in INVALID_TOKEN_CODES or not autologin.enabled():
+            raise
+        data = _call(function, params, autologin.refresh(token))
+
+    if use_original_data:
+        return data
+
+    for field_path in DELETE_FIELDS.get(function, []):
+        delete(data, field_path, ignore_missing=True)
+
+    return data
+
+
+def _call(function: APIFunction, params: dict | None, token: str):
+    query = {"wsfunction": function.value, "moodlewsrestformat": "json"}
+    form = {"wstoken": token}
     if params:
-        request_params.update(params)
+        form.update(params)
 
     logger.info(
         f"Getting moodle data for `{function.value}`"
@@ -109,17 +172,13 @@ def get_moodle_api_data(
     )
 
     try:
-        if function == APIFunction.enrol_self_enrol_user:
-            rsp = requests.post(MOODLE_URL, data=request_params, timeout=30)
-        else:
-            rsp = requests.get(MOODLE_URL, params=request_params, timeout=30)
+        # The token goes in the POST body, so it stays out of URLs and access logs.
+        # Redirects are not followed: they could resend the form, token included.
+        rsp = requests.post(MOODLE_URL, params=query, data=form, timeout=30, allow_redirects=False)
     except requests.RequestException as e:
-        # Requests exceptions can contain the URL, token and enrolment key.
+        # Requests exceptions can contain the URL and token.
         logger.error(f"Network error calling {function.value}: {type(e).__name__}")
-        message = "Network request failed."
-        if function == APIFunction.enrol_self_enrol_user:
-            message += " Enrolment outcome is unknown; check get_my_courses before retrying."
-        raise MoodleAPIError("network_error", message, function.value) from None
+        raise MoodleAPIError("network_error", "Network request failed.", function.value) from None
 
     if rsp.status_code != 200:
         logger.error(f"Moodle API HTTP error: {rsp.status_code} for {function.value}")
@@ -136,12 +195,8 @@ def get_moodle_api_data(
         error_msg = data.get("message", "Unknown Moodle API error")
         error_code = data.get("errorcode", "unknown")
         logger.error(f"Moodle API error: [{error_code}] {error_msg}")
+        if error_code in INVALID_TOKEN_CODES:
+            error_msg = f"The Moodle token is invalid or has expired. {LOGIN_HINT}"
         raise MoodleAPIError(error_code, error_msg, function.value)
-
-    if use_original_data:
-        return data
-
-    for field_path in DELETE_FIELDS.get(function, []):
-        delete(data, field_path, ignore_missing=True)
 
     return data
