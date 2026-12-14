@@ -2,7 +2,8 @@
 
 Remote MCP clients such as Claude connectors cannot receive files, so instead of
 downloading, ``read_course_file`` fetches a file into memory and returns its text
-(PDF, Word, PowerPoint, plain text and source code) or the image itself.
+(PDF, Word, PowerPoint, Excel, web pages, subtitles, plain text and source code)
+or the image itself.
 """
 
 import io
@@ -16,6 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import requests
 from typing_extensions import TypedDict
 
+from .activities import html_to_text
 from .moodle import APIFunction, MOODLE_URL, get_moodle_api_data, get_token
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -35,10 +37,13 @@ PAGE_IMAGES_TOTAL_BYTES = 1_500_000
 PDF_EXTENSIONS = {".pdf"}
 WORD_EXTENSIONS = {".docx"}
 SLIDE_EXTENSIONS = {".pptx"}
+SHEET_EXTENSIONS = {".xlsx", ".xlsm"}
+HTML_EXTENSIONS = {".html", ".htm", ".xhtml"}
+SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".sbv", ".ass", ".ssa", ".lrc"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml",
-    ".toml", ".ini", ".cfg", ".conf", ".log", ".html", ".htm", ".tex", ".bib", ".ipynb",
+    ".toml", ".ini", ".cfg", ".conf", ".log", ".tex", ".bib", ".ipynb",
     ".py", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".java", ".kt", ".js", ".ts", ".jsx",
     ".tsx", ".go", ".rs", ".rb", ".php", ".cs", ".swift", ".m", ".r", ".lua", ".hs", ".ml",
     ".scala", ".sql", ".sh", ".bash", ".ps1", ".bat", ".asm", ".s", ".v", ".sv", ".vhd",
@@ -97,6 +102,12 @@ def _kind(metadata: dict) -> str | None:
         return "docx"
     if suffix in SLIDE_EXTENSIONS:
         return "pptx"
+    if suffix in SHEET_EXTENSIONS:
+        return "xlsx"
+    if suffix in HTML_EXTENSIONS or mimetype in {"text/html", "application/xhtml+xml"}:
+        return "html"
+    if suffix in SUBTITLE_EXTENSIONS:
+        return "text"
     if suffix in IMAGE_EXTENSIONS:
         return "image"
     if suffix in TEXT_EXTENSIONS or path.stem in TEXT_NAMES or mimetype.startswith("text/"):
@@ -249,6 +260,104 @@ def _read_pptx(data: bytes, pages: str | None, max_chars: int):
     return text, len(slides), shown, next_page, []
 
 
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+
+def _local(node) -> tuple[str, str]:
+    """(namespace, tag) of an XML element."""
+    tag = node.tag if isinstance(node.tag, str) else ""
+    if tag.startswith("{"):
+        namespace, _, name = tag[1:].partition("}")
+        return namespace, name
+    return "", tag
+
+
+def _math_text(node) -> str:
+    """An Office Math (OMML) equation as linear text: ∫_0^1 x^2 dx = 1/3."""
+    _, tag = _local(node)
+
+    def part(name: str) -> str:
+        child = node.find(f"{{{M_NS}}}{name}")
+        return _math_text(child) if child is not None else ""
+
+    def group(text: str) -> str:
+        return text if len(text) <= 1 or re.fullmatch(r"[\w.]+", text) else f"({text})"
+
+    def prop(holder: str, name: str, default: str) -> str:
+        element = node.find(f"{{{M_NS}}}{holder}/{{{M_NS}}}{name}")
+        return element.get(f"{{{M_NS}}}val", default) if element is not None else default
+
+    if tag == "t":
+        return node.text or ""
+    if tag.endswith("Pr"):
+        return ""
+    if tag == "f":
+        return f"{group(part('num'))}/{group(part('den'))}"
+    if tag == "sSup":
+        return f"{group(part('e'))}^{group(part('sup'))}"
+    if tag == "sSub":
+        return f"{group(part('e'))}_{group(part('sub'))}"
+    if tag == "sSubSup":
+        return f"{group(part('e'))}_{group(part('sub'))}^{group(part('sup'))}"
+    if tag == "sPre":
+        return f"_{group(part('sub'))}^{group(part('sup'))}{group(part('e'))}"
+    if tag == "rad":
+        degree = part("deg")
+        return f"√({part('e')})" if not degree else f"{group(degree)}√({part('e')})"
+    if tag == "nary":
+        text = prop("naryPr", "chr", "∫")
+        if part("sub"):
+            text += "_" + group(part("sub"))
+        if part("sup"):
+            text += "^" + group(part("sup"))
+        return f"{text} {part('e')}"
+    if tag == "d":
+        items = [_math_text(e) for e in node.findall(f"{{{M_NS}}}e")]
+        return prop("dPr", "begChr", "(") + prop("dPr", "sepChr", "|").join(items) + prop("dPr", "endChr", ")")
+    if tag == "func":
+        return f"{part('fName')} {part('e')}"
+    if tag == "limLow":
+        return f"{part('e')}_{group(part('lim'))}"
+    if tag == "limUpp":
+        return f"{part('e')}^{group(part('lim'))}"
+    if tag == "bar":
+        return f"overline({part('e')})"
+    if tag == "acc":
+        return part("e") + prop("accPr", "chr", "\u0302")
+    if tag == "eqArr":
+        return "; ".join(_math_text(e) for e in node.findall(f"{{{M_NS}}}e"))
+    if tag == "m":
+        rows = [", ".join(_math_text(e) for e in row.findall(f"{{{M_NS}}}e"))
+                for row in node.findall(f"{{{M_NS}}}mr")]
+        return "[" + "; ".join(rows) + "]"
+    return "".join(_math_text(child) for child in node)
+
+
+def _word_text(node) -> str:
+    """The text of a Word paragraph, equations included (python-docx's .text leaves them out)."""
+    parts: list[str] = []
+
+    def walk(element):
+        namespace, tag = _local(element)
+        if namespace == W_NS and tag == "t":
+            parts.append(element.text or "")
+        elif namespace == W_NS and tag == "tab":
+            parts.append("\t")
+        elif namespace == W_NS and tag in {"br", "cr"}:
+            parts.append("\n")
+        elif namespace == W_NS and tag in {"delText", "instrText", "rPr", "pPr"}:
+            return
+        elif namespace == M_NS and tag == "oMath":
+            parts.append(f" {_math_text(element).strip()} ")
+        else:
+            for child in element:
+                walk(child)
+
+    walk(node)
+    return re.sub(r"[ \t]{2,}", " ", "".join(parts)).strip()
+
+
 def _docx_text(data: bytes) -> str:
     from docx import Document
     from docx.table import Table
@@ -260,7 +369,7 @@ def _docx_text(data: bytes) -> str:
         tag = element.tag.rsplit("}", 1)[-1]
         if tag == "p":
             paragraph = Paragraph(element, document)
-            text = paragraph.text.strip()
+            text = _word_text(element)
             if not text:
                 continue
             style = (paragraph.style.name if paragraph.style is not None else "") or ""
@@ -268,8 +377,41 @@ def _docx_text(data: bytes) -> str:
             lines.append(("#" * int(level.group(1)) + " " + text) if level else text)
         elif tag == "tbl":
             for row in Table(element, document).rows:
-                lines.append(" | ".join(cell.text.strip() for cell in row.cells))
+                lines.append(" | ".join(" / ".join(t for t in (_word_text(p._p) for p in cell.paragraphs) if t)
+                                        for cell in row.cells))
     return "\n".join(lines)
+
+
+def _cell_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if hasattr(value, "isoformat"):
+        return value.isoformat(sep=" ") if hasattr(value, "hour") and (value.hour or value.minute) else \
+            (value.date() if hasattr(value, "date") else value).isoformat()
+    return " ".join(str(value).split())
+
+
+def _xlsx_text(data: bytes) -> str:
+    """Every sheet of a workbook, one row per line with cells joined by " | " (values, not formulas)."""
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    lines = []
+    try:
+        for sheet in workbook.worksheets:
+            lines.append(f"## Sheet: {sheet.title}")
+            for row in sheet.iter_rows(values_only=True):
+                cells = [_cell_text(v) for v in row]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if cells:
+                    lines.append(" | ".join(cells))
+            lines.append("")
+    finally:
+        workbook.close()
+    return "\n".join(lines).strip()
 
 
 def _decode_text(data: bytes) -> str:
@@ -385,7 +527,8 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
     kind = _kind(metadata)
     if kind is None:
         raise FileReadError(f"Cannot read {metadata['filename']!r}: supported types are PDF, .docx, .pptx, "
-                         "images and plain text or source code (not .doc, .ppt, spreadsheets or archives)")
+                            ".xlsx, images, web pages, subtitles and plain text or source code "
+                            "(not .doc, .ppt, .xls, audio, video or archives)")
     if as_images and kind not in {"pdf", "image"}:
         raise FileReadError(f"as_images works for PDFs and image files, not {metadata['filename']!r}; "
                             "read it as text instead")
@@ -404,7 +547,7 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
 
 def _render_page_images(courseid: int, metadata: dict, data: bytes, pages: str | None) -> list[str | Image]:
     images, total, shown, next_page = _pdf_page_images(data, pages)
-    extra = f"Showing pages {_ranges(shown)} of {total} as images."
+    extra = f"Showing {_label('page', shown)} {_ranges(shown)} of {total} as images."
     if next_page:
         extra += f" Call again with pages=\"{next_page}-\" (and as_images=true) for more."
     result: list[str | Image] = [_header(courseid, metadata, extra)]
@@ -420,14 +563,20 @@ def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | 
 
     if kind in {"pdf", "pptx"}:
         reader = _read_pdf if kind == "pdf" else _read_pptx
-        label = "pages" if kind == "pdf" else "slides"
         text, total, shown, next_page, notes = reader(data, pages, max_chars)
-        extra = f"Showing {label} {_ranges(shown)} of {total}."
+        extra = f"Showing {_label('page' if kind == 'pdf' else 'slide', shown)} {_ranges(shown)} of {total}."
         if next_page:
             extra += f" Truncated at {max_chars} characters; call again with pages=\"{next_page}-\" for the rest."
         return ["\n".join([_header(courseid, metadata, extra), *notes, "", text])]
 
-    full = _docx_text(data) if kind == "docx" else _decode_text(data)
+    if kind == "docx":
+        full = _docx_text(data)
+    elif kind == "xlsx":
+        full = _xlsx_text(data)
+    elif kind == "html":
+        full = html_to_text(_decode_text(data)) or ""
+    else:
+        full = _decode_text(data)
     offset = max(0, int(offset))
     if offset and offset >= len(full):
         raise FileReadError(f"offset {offset} is past the end of the text ({len(full)} characters)")
@@ -437,6 +586,10 @@ def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | 
     if end < len(full):
         extra += f" Truncated; call again with offset={end} for the rest."
     return [_header(courseid, metadata, extra) + "\n\n" + text]
+
+
+def _label(word: str, indexes: list[int]) -> str:
+    return word if len(indexes) == 1 else word + "s"
 
 
 def _ranges(indexes: list[int]) -> str:

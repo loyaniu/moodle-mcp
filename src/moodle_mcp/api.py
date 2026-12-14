@@ -1,7 +1,8 @@
 import html
 import re
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from typing_extensions import TypedDict
 
 from glom import Coalesce, glom
@@ -16,7 +17,9 @@ from .activities import (
     short_description,
 )
 from .logger import logger
+from .timeutil import DAY, day_bounds, iso, now_ts, week_bounds, week_start
 from .moodle import (
+    INVALID_TOKEN_CODES,
     APIFunction,
     MoodleAPIError,
     format_moodle_array_params,
@@ -78,6 +81,8 @@ class Assignment(TypedDict):
     intro: str | None
     courseid: int
     coursename: str
+    # A grade item with nothing to hand in (a quiz score, an offline mark).
+    grade_only: bool
 
 
 class AssignmentStatus(TypedDict):
@@ -88,7 +93,10 @@ class AssignmentStatus(TypedDict):
     extensionduedate: int
     late: bool
     submitted: bool
+    submitted_at: int
     graded: bool
+    grade: str | None
+    graded_at: int
 
 
 class UpcomingDeadline(TypedDict):
@@ -125,6 +133,15 @@ class SearchResult(TypedDict):
     course_name: str | None
 
 
+class RecentGrade(TypedDict):
+    assignment_id: int
+    name: str
+    course: str
+    grade: str | None
+    graded_at: int
+    graded_at_formatted: str | None
+
+
 class SemesterDashboardCourse(TypedDict):
     id: int
     fullname: str
@@ -136,7 +153,7 @@ class SemesterDashboardCourse(TypedDict):
 class SemesterDashboard(TypedDict):
     courses: list[SemesterDashboardCourse]
     upcoming_deadlines: list[UpcomingDeadline]
-    recent_grades: list[GradeItem]
+    recent_grades: list[RecentGrade]
 
 
 class ActionableTask(TypedDict):
@@ -196,6 +213,8 @@ class CourseProgress(TypedDict):
     progress_percentage: float | None
     completed_activities: int
     total_activities: int
+    # "activity completion" (Moodle's completion tracking), "assignments submitted", or None.
+    basis: str | None
 
 
 class WeekLoad(TypedDict):
@@ -217,7 +236,7 @@ class DailyBriefing(TypedDict):
     date: str
     overdue_count: int
     today_deadlines: list[UpcomingDeadline]
-    recent_grades: list[GradeItem]
+    recent_grades: list[RecentGrade]
     upcoming_events: list[UpcomingEvent]
     actionable_tasks_summary: list[dict]
 
@@ -368,27 +387,21 @@ def get_upcoming_events() -> list[UpcomingEvent]:
 
     to_json_file(data, "calendar_upcoming_view.json")
 
-    # define the extraction specification to get the required fields
-    upcoming_events_spec = (
-        "events",
-        [
-            {
-                "id": "id",
-                "name": "name",
-                "formattedtime": "formattedtime",
-                "url": "url",
-                "description": "description",
-                "popupname": "popupname",
-            }
-        ],
-    )
+    events = [
+        {
+            "id": event.get("id", 0),
+            "name": _text(event.get("name"), plain=True) or "",
+            # formattedtime is HTML ("<a href=...>明天</a>, PM 11:59"); timestart is exact.
+            "formattedtime": iso(event.get("timestart")) or _text(event.get("formattedtime"), plain=True) or "",
+            "url": event.get("url") or "",
+            "description": _text(event.get("description")) or "",
+            "popupname": _text(event.get("popupname"), plain=True) or "",
+        }
+        for event in data.get("events") or []
+    ]
 
-    # use glom to extract the data
-    upcoming_events = glom(data, upcoming_events_spec)
-
-    logger.info(f"Extracted {len(upcoming_events)} upcoming events")
-
-    return upcoming_events
+    logger.info(f"Extracted {len(events)} upcoming events")
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -508,11 +521,12 @@ def get_assignments(courseids: list[int] | None = None) -> list[Assignment]:
                 {
                     "id": assign.get("id", 0),
                     "name": assign.get("name", ""),
-                    "duedate": assign.get("duedate", 0),
-                    "cutoffdate": assign.get("cutoffdate", 0),
-                    "intro": assign.get("intro", None),
+                    "duedate": assign.get("duedate") or 0,
+                    "cutoffdate": assign.get("cutoffdate") or 0,
+                    "intro": html_to_text(assign.get("intro")),
                     "courseid": course_id,
                     "coursename": course_name,
+                    "grade_only": bool(assign.get("nosubmissions")),
                 }
             )
 
@@ -558,6 +572,10 @@ def get_assignment_status(assignid: int, with_dates: bool = False) -> Assignment
     # Group assignments report the submission under "teamsubmission".
     submission = lastattempt.get("teamsubmission") or lastattempt.get("submission") or {}
     submission_status = submission.get("status")
+    submitted = submission_status == "submitted"
+    # "feedback" is only there once a grade has been released to the student.
+    feedback = data.get("feedback") or {}
+    grade = feedback.get("grade") or {}
     duedate, cutoffdate = _get_assignment_dates(assignid) if with_dates else (0, 0)
 
     return {
@@ -567,8 +585,11 @@ def get_assignment_status(assignid: int, with_dates: bool = False) -> Assignment
         "cutoffdate": cutoffdate,
         "extensionduedate": lastattempt.get("extensionduedate") or 0,
         "late": bool(lastattempt.get("late")),
-        "submitted": submission_status == "submitted",
-        "graded": bool(lastattempt.get("graded")),
+        "submitted": submitted,
+        "submitted_at": (submission.get("timemodified") or 0) if submitted else 0,
+        "graded": bool(lastattempt.get("graded")) or bool(feedback.get("gradefordisplay")),
+        "grade": _text(feedback.get("gradefordisplay"), plain=True),
+        "graded_at": grade.get("timemodified") or 0,
     }
 
 
@@ -578,42 +599,9 @@ def get_assignment_status(assignid: int, with_dates: bool = False) -> Assignment
 
 
 def get_upcoming_deadlines() -> list[UpcomingDeadline]:
-    assignments = get_assignments()
-    now = int(datetime.now(timezone.utc).timestamp())
-
-    # Filter to assignments with future due dates
-    upcoming = [a for a in assignments if a["duedate"] > now and a["duedate"] > 0]
-
-    result: list[UpcomingDeadline] = []
-    for assign in upcoming:
-        submitted = False
-        submission_status = None
-
-        try:
-            status = get_assignment_status(assign["id"])
-            submitted = status["submitted"]
-            submission_status = status["submission_status"]
-        except Exception as e:
-            logger.warning(
-                f"Could not get status for assignment {assign['id']}: {e}"
-            )
-
-        result.append(
-            {
-                "assignment_id": assign["id"],
-                "assignment_name": assign["name"],
-                "course_name": assign["coursename"],
-                "duedate": assign["duedate"],
-                "duedate_formatted": datetime.fromtimestamp(
-                    assign["duedate"], tz=timezone.utc
-                ).isoformat(),
-                "submitted": submitted,
-                "submission_status": submission_status,
-            }
-        )
-
-    # Sort by due date
-    result.sort(key=lambda x: x["duedate"])
+    now = now_ts()
+    upcoming = [a for a in get_assignments() if not a["grade_only"] and a["duedate"] > now]
+    result = _upcoming(upcoming, _statuses(upcoming))
     logger.info(f"Found {len(result)} upcoming deadlines")
     return result
 
@@ -660,6 +648,33 @@ def _get_course_grades_overview() -> list[CourseGrade]:
 
 
 GRADE_TIMEOUT = 60
+
+STATUS_WORKERS = 6
+# Errors that mean no request can succeed, as opposed to one assignment being off limits.
+CONNECTION_ERRORS = INVALID_TOKEN_CODES | {"no_token", "invalidlogin", "servicerequireslogin", "network_error",
+                                         "http_error", "invalid_response"}
+RECENTLY_GRADED_DAYS = 14
+DUE_SOON_DAYS = 3
+
+# core_course_get_updates_since names what changed in an activity.
+UPDATE_NAMES = {
+    "configuration": "settings changed",
+    "fileupdated": "file updated",
+    "introfiles": "description files changed",
+    "gradeitems": "grades changed",
+    "outcomes": "outcomes changed",
+    "comments": "new comments",
+    "ratings": "new ratings",
+    "completion": "completion changed",
+    "submissions": "submission changed",
+    "usersubmissions": "submissions changed",
+    "discussions": "new or changed discussions",
+    "posts": "new posts",
+    "entries": "new entries",
+    "attempts": "attempts changed",
+    "questions": "questions changed",
+    "answers": "answers changed",
+}
 
 
 def _text(value, plain: bool = False) -> str | None:
@@ -767,11 +782,14 @@ def search_course_materials(query: str) -> list[SearchResult]:
     Moodle global search (core_search_*) is an optional subsystem that is
     disabled by default and needs a configured search engine, so it cannot be
     relied on. Instead we search client-side over the contents of the enrolled
-    courses, matching section names, activity names and file names. This works
-    on any Moodle instance.
+    courses, matching section names, activity names, file names and activity
+    descriptions. A result has the whole query in it, or every word of it.
     """
     needle = query.lower().strip()
+    terms = needle.split()
     results: list[SearchResult] = []
+    if not needle:
+        return results
 
     for course in get_my_courses():
         try:
@@ -789,8 +807,8 @@ def search_course_materials(query: str) -> list[SearchResult]:
                     for c in (module.get("contents") or [])
                     if isinstance(c, dict)
                 ]
-                haystack = " ".join([name, section_name, *filenames]).lower()
-                if needle and needle in haystack:
+                haystack = " ".join([name, section_name, *filenames, module.get("description") or ""]).lower()
+                if needle in haystack or all(term in haystack for term in terms):
                     results.append(
                         {
                             "title": name,
@@ -810,64 +828,43 @@ def search_course_materials(query: str) -> list[SearchResult]:
 
 
 def semester_dashboard() -> SemesterDashboard:
-    # Fetch courses
     courses: list[Course] = []
     try:
         courses = get_my_courses()
     except Exception as e:
         logger.warning(f"Failed to fetch courses for dashboard: {e}")
 
-    # Fetch upcoming deadlines
-    deadlines: list[UpcomingDeadline] = []
-    try:
-        deadlines = get_upcoming_deadlines()
-    except Exception as e:
-        logger.warning(f"Failed to fetch deadlines for dashboard: {e}")
+    # The summary is built on these: if they cannot be read, say so instead of reporting zeros.
+    assignments = get_assignments()
+    statuses = _statuses(assignments)
 
-    # Fetch grade overview
     grade_overview: list[CourseGrade] = []
     try:
         grade_overview = _get_course_grades_overview()
     except Exception as e:
         logger.warning(f"Failed to fetch grades for dashboard: {e}")
 
-    # Build recent grades from overview (only courses that have a grade)
-    recent_grades: list[GradeItem] = [
-        {
-            "itemname": g["course_name"],
-            "grade": g["grade"],
-            "percentage": None,
-            "feedback": None,
-        }
-        for g in grade_overview
-        if g["grade"]
-    ]
-
-    # Build course list with grades attached
     dashboard_courses: list[SemesterDashboardCourse] = []
     for c in courses:
-        course_grade = next(
-            (
-                g["grade"]
-                for g in grade_overview
-                if g["courseid"] == c["id"] and g["grade"]
-            ),
-            None,
-        )
+        progress = c["progress"]
+        try:
+            progress = _progress(c, assignments, statuses)["progress_percentage"]
+        except Exception as e:
+            logger.warning(f"Could not work out progress for course {c['id']}: {e}")
         dashboard_courses.append(
             {
                 "id": c["id"],
                 "fullname": c["fullname"],
                 "shortname": c["shortname"],
-                "progress": c["progress"],
-                "grade": course_grade,
+                "progress": progress,
+                "grade": _course_grade(grade_overview, c["id"]),
             }
         )
 
     return {
         "courses": dashboard_courses,
-        "upcoming_deadlines": deadlines,
-        "recent_grades": recent_grades,
+        "upcoming_deadlines": _upcoming(assignments, statuses),
+        "recent_grades": _recent_grades(assignments, statuses, now_ts() - RECENTLY_GRADED_DAYS * DAY),
     }
 
 
@@ -879,76 +876,7 @@ def semester_dashboard() -> SemesterDashboard:
 def get_actionable_tasks() -> list[ActionableTask]:
     """Returns prioritized list of tasks needing action, sorted by urgency."""
     assignments = get_assignments()
-    now = int(datetime.now(timezone.utc).timestamp())
-
-    tasks: list[ActionableTask] = []
-
-    for assign in assignments:
-        try:
-            status = get_assignment_status(assign["id"])
-        except Exception as e:
-            logger.warning(f"Could not get status for assignment {assign['id']}: {e}")
-            continue
-
-        submitted = status["submitted"]
-        graded = status["graded"]
-        duedate = assign["duedate"]
-
-        # Determine urgency
-        if not submitted:
-            if duedate > 0 and duedate < now:
-                urgency = "overdue"
-            elif duedate > 0 and (duedate - now) < 3 * 86400:
-                urgency = "due_soon"
-            elif duedate > 0:
-                urgency = "upcoming"
-            else:
-                urgency = "no_due_date"
-        elif graded:
-            urgency = "recently_graded"
-        else:
-            continue  # submitted but not yet graded — no action needed
-
-        # Determine status string
-        if submitted:
-            task_status = "graded" if graded else "submitted"
-        else:
-            task_status = status["submission_status"] or "not_started"
-
-        duedate_formatted = None
-        if duedate > 0:
-            duedate_formatted = datetime.fromtimestamp(
-                duedate, tz=timezone.utc
-            ).isoformat()
-
-        tasks.append(
-            {
-                "id": assign["id"],
-                "name": assign["name"],
-                "course": assign["coursename"],
-                "duedate": duedate,
-                "duedate_formatted": duedate_formatted,
-                "status": task_status,
-                "urgency": urgency,
-                "type": "assignment",
-            }
-        )
-
-    # Sort: overdue first, then by due date, no_due_date last
-    urgency_order = {
-        "overdue": 0,
-        "due_soon": 1,
-        "upcoming": 2,
-        "recently_graded": 3,
-        "no_due_date": 4,
-    }
-    tasks.sort(
-        key=lambda t: (
-            urgency_order.get(t["urgency"], 99),
-            t["duedate"] if t["duedate"] > 0 else float("inf"),
-        )
-    )
-
+    tasks = _tasks(assignments, _statuses(assignments))
     logger.info(f"Found {len(tasks)} actionable tasks")
     return tasks
 
@@ -960,41 +888,9 @@ def get_actionable_tasks() -> list[ActionableTask]:
 
 def get_overdue_assignments() -> list[OverdueAssignment]:
     """Returns assignments past due date that are unsubmitted, sorted by most overdue first."""
-    assignments = get_assignments()
-    now = int(datetime.now(timezone.utc).timestamp())
-
-    overdue: list[OverdueAssignment] = []
-    for assign in assignments:
-        if assign["duedate"] <= 0 or assign["duedate"] >= now:
-            continue
-
-        try:
-            status = get_assignment_status(assign["id"])
-        except Exception as e:
-            logger.warning(f"Could not get status for assignment {assign['id']}: {e}")
-            continue
-
-        if status["submitted"]:
-            continue
-
-        days_overdue = (now - assign["duedate"]) // 86400
-
-        overdue.append(
-            {
-                "id": assign["id"],
-                "name": assign["name"],
-                "course": assign["coursename"],
-                "duedate": assign["duedate"],
-                "duedate_formatted": datetime.fromtimestamp(
-                    assign["duedate"], tz=timezone.utc
-                ).isoformat(),
-                "days_overdue": days_overdue,
-                "submission_status": status["submission_status"],
-            }
-        )
-
-    # Sort by days_overdue descending (most overdue first)
-    overdue.sort(key=lambda x: x["days_overdue"], reverse=True)
+    now = now_ts()
+    past = [a for a in get_assignments() if not a["grade_only"] and 0 < a["duedate"] < now]
+    overdue = _overdue(past, _statuses(past))
     logger.info(f"Found {len(overdue)} overdue assignments")
     return overdue
 
@@ -1007,12 +903,10 @@ def get_overdue_assignments() -> list[OverdueAssignment]:
 def get_recent_activity(since: int | None = None) -> list[RecentActivity]:
     """Returns recent activity/updates across courses."""
     if since is None:
-        # Default: last 7 days
-        since = int(datetime.now(timezone.utc).timestamp()) - 7 * 86400
+        since = now_ts() - 7 * DAY
 
     activities: list[RecentActivity] = []
-
-    # Primary: try Moodle's course updates API
+    errors: list[MoodleAPIError] = []
     courses = get_my_courses()
     for course in courses:
         try:
@@ -1020,53 +914,46 @@ def get_recent_activity(since: int | None = None) -> list[RecentActivity]:
                 APIFunction.core_course_get_updates_since,
                 params={"courseid": str(course["id"]), "since": str(since)},
             )
-            to_json_file(data, f"course_updates_{course['id']}.json")
-            # Parse updates from response
-            instances = data.get("instances", []) if isinstance(data, dict) else []
-            for inst in instances:
-                activities.append(
-                    {
-                        "course": course["fullname"],
-                        "type": "update",
-                        "description": f"Update in {inst.get('component', 'unknown')}: {inst.get('name', '')}",
-                        "timestamp": inst.get("timecreated", since),
-                        "timestamp_formatted": datetime.fromtimestamp(
-                            inst.get("timecreated", since), tz=timezone.utc
-                        ).isoformat(),
-                        "url": None,
-                    }
-                )
         except MoodleAPIError as e:
-            logger.warning(
-                f"Course updates API unavailable for course {course['id']}: {e}"
-            )
+            logger.warning(f"Course updates API unavailable for course {course['id']}: {e}")
+            errors.append(e)
             continue
-        except Exception as e:
-            logger.warning(f"Unexpected error for course {course['id']}: {e}")
-            continue
+        to_json_file(data, f"course_updates_{course['id']}.json")
 
-    # Fallback supplement: recent grade changes if no updates API data
-    if not activities:
+        # {"instances": [{"contextlevel": "module", "id": <cmid>, "updates": [{"name", "timeupdated"}]}]}
+        instances = [i for i in (data.get("instances") or []) if i.get("updates")]
+        if not instances:
+            continue
         try:
-            grades_overview = _get_course_grades_overview()
-            for g in grades_overview:
-                if g["grade"]:
-                    activities.append(
-                        {
-                            "course": g["course_name"],
-                            "type": "grade",
-                            "description": f"Grade received: {g['grade']}",
-                            "timestamp": since,
-                            "timestamp_formatted": datetime.fromtimestamp(
-                                since, tz=timezone.utc
-                            ).isoformat(),
-                            "url": None,
-                        }
-                    )
-        except Exception as e:
-            logger.warning(f"Failed to fetch grades for activity fallback: {e}")
+            modules = _modules(_raw_contents(course["id"]))
+        except MoodleAPIError as e:
+            logger.warning(f"Could not name the updated activities in course {course['id']}: {e}")
+            modules = {}
 
-    # Sort by timestamp descending (newest first)
+        for inst in instances:
+            updates = sorted(inst["updates"], key=lambda u: u.get("timeupdated") or 0, reverse=True)
+            when = max(u.get("timeupdated") or 0 for u in updates) or since
+            changes = ", ".join(dict.fromkeys(UPDATE_NAMES.get(u.get("name"), u.get("name") or "changed")
+                                              for u in updates))
+            module = modules.get(inst.get("id")) or {}
+            if inst.get("contextlevel") == "module":
+                what = f"{module.get('name') or 'Activity ' + str(inst.get('id'))} ({module.get('modname', 'activity')})"
+            else:
+                what = inst.get("contextlevel") or "course"
+            activities.append(
+                {
+                    "course": course["fullname"],
+                    "type": module.get("modname") or inst.get("contextlevel") or "update",
+                    "description": f"{what}: {changes}",
+                    "timestamp": when,
+                    "timestamp_formatted": iso(when),
+                    "url": module.get("url"),
+                }
+            )
+
+    if errors and len(errors) == len(courses):
+        raise errors[0]
+
     activities.sort(key=lambda x: x["timestamp"], reverse=True)
     logger.info(f"Found {len(activities)} recent activities since {since}")
     return activities
@@ -1081,18 +968,14 @@ def get_course_announcements(courseid: int | None = None) -> list[CourseAnnounce
     """Gets announcements from course news forums."""
     announcements: list[CourseAnnouncement] = []
 
-    # Step 1: Get course IDs and name map
+    courses = get_my_courses()
     if courseid:
         course_ids = [courseid]
-        # Get the course name
-        courses = get_my_courses()
         course_map = {c["id"]: c["fullname"] for c in courses if c["id"] == courseid}
     else:
-        courses = get_my_courses()
         course_ids = [c["id"] for c in courses]
         course_map = {c["id"]: c["fullname"] for c in courses}
 
-    # Step 2: Get forums for courses
     params = format_moodle_array_params("courseids", course_ids)
     try:
         forums_data = get_moodle_api_data(
@@ -1105,20 +988,16 @@ def get_course_announcements(courseid: int | None = None) -> list[CourseAnnounce
 
     to_json_file(forums_data, "forums.json")
 
-    # Handle both dict and list response formats
     forums_list = forums_data if isinstance(forums_data, list) else forums_data.get("forums", [])
 
-    # Step 3: Find news/announcement forums (type "news")
+    # News forums ("公告") hold the announcements.
     for forum in forums_list:
-        forum_type = forum.get("type", "")
-        if forum_type != "news":
+        if forum.get("type", "") != "news":
             continue
 
         forum_id = forum.get("id", 0)
-        course_id = forum.get("course", 0)
-        course_name = course_map.get(course_id, "")
+        course_name = course_map.get(forum.get("course", 0), "")
 
-        # Step 4: Get discussions from this forum
         try:
             discussions_data = get_moodle_api_data(
                 APIFunction.mod_forum_get_forum_discussions,
@@ -1133,27 +1012,19 @@ def get_course_announcements(courseid: int | None = None) -> list[CourseAnnounce
 
         discussion_list = discussions_data.get("discussions", []) if isinstance(discussions_data, dict) else discussions_data
         for disc in discussion_list:
-            # Strip HTML tags from message for cleaner output
-            message = disc.get("message", "")
-            message = re.sub(r"<[^>]+>", "", message).strip()
-
             created = disc.get("created", 0) or disc.get("timemodified", 0)
-
             announcements.append(
                 {
                     "id": disc.get("id", 0),
-                    "subject": disc.get("subject", ""),
-                    "message": message,
+                    "subject": _text(disc.get("subject"), plain=True) or "",
+                    "message": html_to_text(disc.get("message")) or "",
                     "course": course_name,
                     "author": disc.get("userfullname", ""),
                     "date": created,
-                    "date_formatted": datetime.fromtimestamp(
-                        created, tz=timezone.utc
-                    ).isoformat() if created > 0 else "",
+                    "date_formatted": iso(created) or "",
                 }
             )
 
-    # Sort by date descending (newest first)
     announcements.sort(key=lambda x: x["date"], reverse=True)
     logger.info(f"Found {len(announcements)} announcements")
     return announcements
@@ -1166,74 +1037,55 @@ def get_course_announcements(courseid: int | None = None) -> list[CourseAnnounce
 
 def get_course_health(courseid: int) -> CourseHealth:
     """Overall health check for a course: progress, grades, unsubmitted/overdue counts."""
-    now = int(datetime.now(timezone.utc).timestamp())
-    course_name = ""
-
-    # Get course info
+    now = now_ts()
     courses = get_my_courses()
     course = next((c for c in courses if c["id"] == courseid), None)
+    course_name = course["fullname"] if course else ""
+
+    sections: list[dict] = []
+    try:
+        sections = _raw_contents(courseid)
+    except MoodleAPIError as e:
+        logger.warning(f"Could not fetch course content for course {courseid}: {e}")
+
+    assignments = [a for a in get_assignments(courseids=[courseid]) if not a["grade_only"]]
+    statuses = _statuses(assignments)
+
     progress = None
     if course:
-        course_name = course["fullname"]
-        progress = course.get("progress")
+        try:
+            progress = _progress(course, assignments, statuses, sections)["progress_percentage"]
+        except Exception as e:
+            logger.warning(f"Could not work out progress for course {courseid}: {e}")
 
-    # Get course grade
     grade = None
     try:
-        grade_items = _get_course_grades_detail(courseid)
-        for item in grade_items:
-            if item["grade"] and "course" in item["itemname"].lower():
-                grade = item["grade"]
-                break
+        grade = _course_grade(_get_course_grades_overview(), courseid)
     except Exception as e:
-        logger.warning(f"Could not fetch grades for course {courseid}: {e}")
-
-    # Get assignments and their statuses
-    assignments = get_assignments(courseids=[courseid])
-    total_assignments = len(assignments)
-    unsubmitted_count = 0
-    overdue_count = 0
-
-    for assign in assignments:
+        logger.warning(f"Could not fetch the grade overview: {e}")
+    if grade is None:
         try:
-            status = get_assignment_status(assign["id"])
-        except Exception:
-            continue
+            grade = next((item["grade"] for item in _get_course_grades_detail(courseid)
+                          if item["itemtype"] == "course" and item["grade"]), None)
+        except Exception as e:
+            logger.warning(f"Could not fetch grades for course {courseid}: {e}")
 
-        if not status["submitted"]:
-            unsubmitted_count += 1
-            if assign["duedate"] > 0 and assign["duedate"] < now:
-                overdue_count += 1
+    unsubmitted = [a for a in assignments if a["id"] in statuses and not statuses[a["id"]]["submitted"]]
+    overdue = [a for a in unsubmitted if 0 < a["duedate"] < now]
 
-    # Determine last activity from course content
-    last_activity = None
-    try:
-        sections = get_course_content(courseid)
-        last_activity_ts = 0
-        for section in sections:
-            for module in section.get("modules", []):
-                contents = module.get("contents")
-                if contents:
-                    for content in contents:
-                        ts = content.get("timemodified", 0) or content.get("timecreated", 0)
-                        if ts and ts > last_activity_ts:
-                            last_activity_ts = ts
-        if last_activity_ts > 0:
-            last_activity = datetime.fromtimestamp(
-                last_activity_ts, tz=timezone.utc
-            ).isoformat()
-    except Exception as e:
-        logger.warning(f"Could not fetch course content for course {courseid}: {e}")
+    # The newest file in the course: when a teacher last uploaded or replaced something.
+    last = max((c.get("timemodified") or c.get("timecreated") or 0
+                for m in _modules(sections).values() for c in m.get("contents") or []), default=0)
 
     return {
         "courseid": courseid,
         "coursename": course_name,
         "progress": progress,
         "grade": grade,
-        "unsubmitted_count": unsubmitted_count,
-        "overdue_count": overdue_count,
-        "total_assignments": total_assignments,
-        "last_activity": last_activity,
+        "unsubmitted_count": len(unsubmitted),
+        "overdue_count": len(overdue),
+        "total_assignments": len(assignments),
+        "last_activity": iso(last),
     }
 
 
@@ -1244,65 +1096,23 @@ def get_course_health(courseid: int) -> CourseHealth:
 
 def get_course_progress(courseid: int | None = None) -> list[CourseProgress]:
     """Progress/completion for courses. Optionally specify a course ID, or get all courses."""
-    user_id = _get_user_id()
-    results: list[CourseProgress] = []
-
+    courses = get_my_courses()
     if courseid:
-        courses = [c for c in get_my_courses() if c["id"] == courseid]
-    else:
-        courses = get_my_courses()
+        courses = [c for c in courses if c["id"] == courseid]
 
+    assignments = get_assignments(courseids=[c["id"] for c in courses]) if courses else []
+    statuses: dict[int, AssignmentStatus] = {}
+    results: list[CourseProgress] = []
     for course in courses:
-        cid = course["id"]
-        progress_percentage = course.get("progress")
-        completed = 0
-        total = 0
-
-        # Try official completion status API
         try:
-            data = get_moodle_api_data(
-                APIFunction.core_completion_get_course_completion_status,
-                params={"courseid": str(cid), "userid": str(user_id)},
-            )
-            to_json_file(data, f"completion_{cid}.json")
-            # Response structure varies; try common fields
-            completion_status = data.get("completed", False)
-            statuses = data.get("status", []) if isinstance(data, dict) else []
-            total = len(statuses)
-            completed = sum(1 for s in statuses if s.get("complete", False))
-            if total > 0:
-                progress_percentage = round((completed / total) * 100, 1)
+            sections = _raw_contents(course["id"])
         except MoodleAPIError as e:
-            logger.warning(f"Completion API unavailable for course {cid}: {e}")
-            # Fallback: calculate from assignment submissions
-            try:
-                assignments = get_assignments(courseids=[cid])
-                total = len(assignments)
-                if total == 0:
-                    completed = 0
-                else:
-                    submitted_count = 0
-                    for a in assignments:
-                        try:
-                            s = get_assignment_status(a["id"])
-                            if s["submitted"]:
-                                submitted_count += 1
-                        except Exception:
-                            pass
-                    completed = submitted_count
-                    progress_percentage = round((submitted_count / total) * 100, 1)
-            except Exception as inner_e:
-                logger.warning(f"Fallback progress calc failed for course {cid}: {inner_e}")
-
-        results.append(
-            {
-                "courseid": cid,
-                "coursename": course["fullname"],
-                "progress_percentage": progress_percentage,
-                "completed_activities": completed,
-                "total_activities": total,
-            }
-        )
+            logger.warning(f"Could not fetch course content for course {course['id']}: {e}")
+            sections = []
+        if not _tracked_completion(sections)[1]:
+            own = [a for a in assignments if a["courseid"] == course["id"]]
+            statuses.update(_statuses(own))
+        results.append(_progress(course, assignments, statuses, sections))
 
     logger.info(f"Calculated progress for {len(results)} courses")
     return results
@@ -1314,65 +1124,38 @@ def get_course_progress(courseid: int | None = None) -> list[CourseProgress]:
 
 
 def get_study_load() -> StudyLoad:
-    """Study load analysis showing assignment distribution by week."""
-    assignments = get_assignments()
-
-    # Only consider assignments with due dates
-    relevant = [a for a in assignments if a["duedate"] > 0]
+    """Assignments still to come (from this week on), counted per week."""
+    this_monday, _ = week_bounds()
+    start = int(this_monday.timestamp())
+    relevant = [a for a in get_assignments() if not a["grade_only"] and a["duedate"] >= start]
 
     if not relevant:
-        return {
-            "weeks": [],
-            "total_assignments": 0,
-            "heaviest_week": None,
-            "average_per_week": 0.0,
-        }
+        return {"weeks": [], "total_assignments": 0, "heaviest_week": None, "average_per_week": 0.0}
 
-    # Group by ISO week (Monday-Sunday)
     week_map: dict[str, list[Assignment]] = defaultdict(list)
     for a in relevant:
-        dt = datetime.fromtimestamp(a["duedate"], tz=timezone.utc)
-        # Find the Monday of that week
-        monday = dt.date() - timedelta(days=dt.weekday())
-        week_key = monday.isoformat()
-        week_map[week_key].append(a)
+        week_map[week_start(a["duedate"]).date().isoformat()].append(a)
 
-    # Build WeekLoad entries
     weeks: list[WeekLoad] = []
-    for week_start_str, week_assignments in sorted(week_map.items()):
-        monday = datetime.strptime(week_start_str, "%Y-%m-%d").date()
-        sunday = monday + timedelta(days=6)
-        course_names = sorted(set(a["coursename"] for a in week_assignments))
+    for monday, week_assignments in sorted(week_map.items()):
         count = len(week_assignments)
-
-        if count <= 2:
-            load_level = "light"
-        elif count <= 4:
-            load_level = "medium"
-        else:
-            load_level = "heavy"
-
         weeks.append(
             {
-                "week_start": week_start_str,
-                "week_end": sunday.isoformat(),
+                "week_start": monday,
+                "week_end": (datetime.fromisoformat(monday) + timedelta(days=6)).date().isoformat(),
                 "assignment_count": count,
-                "courses": course_names,
-                "load_level": load_level,
+                "courses": sorted(set(a["coursename"] for a in week_assignments)),
+                "load_level": "light" if count <= 2 else "medium" if count <= 4 else "heavy",
             }
         )
 
-    # Find heaviest week
-    heaviest = max(weeks, key=lambda w: w["assignment_count"]) if weeks else None
-
+    heaviest = max(weeks, key=lambda w: w["assignment_count"])
     total = sum(w["assignment_count"] for w in weeks)
-    avg = round(total / len(weeks), 1) if weeks else 0.0
-
     return {
         "weeks": weeks,
         "total_assignments": total,
-        "heaviest_week": heaviest["week_start"] if heaviest else None,
-        "average_per_week": avg,
+        "heaviest_week": heaviest["week_start"],
+        "average_per_week": round(total / len(weeks), 1),
     }
 
 
@@ -1383,73 +1166,32 @@ def get_study_load() -> StudyLoad:
 
 def daily_briefing() -> DailyBriefing:
     """Aggregated daily summary: overdue count, today's deadlines, recent grades, upcoming events, actionable tasks."""
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_start, today_end = day_bounds()
 
-    # Overdue count
-    overdue_items: list[OverdueAssignment] = []
-    try:
-        overdue_items = get_overdue_assignments()
-    except Exception as e:
-        logger.warning(f"Failed to fetch overdue assignments for briefing: {e}")
+    # The summary is built on these: if they cannot be read, say so instead of reporting zeros.
+    assignments = get_assignments()
+    statuses = _statuses(assignments)
 
-    # Today's deadlines
-    today_deadlines: list[UpcomingDeadline] = []
-    try:
-        deadlines = get_upcoming_deadlines()
-        today_start = datetime.now(timezone.utc).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        today_end = today_start + timedelta(days=1)
-        ts_start = int(today_start.timestamp())
-        ts_end = int(today_end.timestamp())
-        today_deadlines = [d for d in deadlines if ts_start <= d["duedate"] < ts_end]
-    except Exception as e:
-        logger.warning(f"Failed to fetch deadlines for briefing: {e}")
+    start, end = int(today_start.timestamp()), int(today_end.timestamp())
+    today_deadlines = [d for d in _upcoming(assignments, statuses) if start <= d["duedate"] < end]
 
-    # Recent grades
-    recent_grades: list[GradeItem] = []
-    try:
-        grade_overview = _get_course_grades_overview()
-        recent_grades = [
-            {
-                "itemname": g["course_name"],
-                "grade": g["grade"],
-                "percentage": None,
-                "feedback": None,
-            }
-            for g in grade_overview
-            if g["grade"]
-        ]
-    except Exception as e:
-        logger.warning(f"Failed to fetch grades for briefing: {e}")
-
-    # Upcoming events
     upcoming_events: list[UpcomingEvent] = []
     try:
         upcoming_events = get_upcoming_events()
     except Exception as e:
         logger.warning(f"Failed to fetch events for briefing: {e}")
 
-    # Actionable tasks summary
-    actionable_summary: list[dict] = []
-    try:
-        tasks = get_actionable_tasks()
-        urgency_counts: dict[str, int] = {}
-        for t in tasks:
-            urgency_counts[t["urgency"]] = urgency_counts.get(t["urgency"], 0) + 1
-        actionable_summary = [
-            {"urgency": k, "count": v} for k, v in urgency_counts.items()
-        ]
-    except Exception as e:
-        logger.warning(f"Failed to fetch tasks for briefing: {e}")
+    urgency_counts: dict[str, int] = {}
+    for t in _tasks(assignments, statuses):
+        urgency_counts[t["urgency"]] = urgency_counts.get(t["urgency"], 0) + 1
 
     return {
-        "date": today,
-        "overdue_count": len(overdue_items),
+        "date": today_start.date().isoformat(),
+        "overdue_count": len(_overdue(assignments, statuses)),
         "today_deadlines": today_deadlines,
-        "recent_grades": recent_grades,
+        "recent_grades": _recent_grades(assignments, statuses, now_ts() - 7 * DAY),
         "upcoming_events": upcoming_events,
-        "actionable_tasks_summary": actionable_summary,
+        "actionable_tasks_summary": [{"urgency": k, "count": v} for k, v in urgency_counts.items()],
     }
 
 
@@ -1459,60 +1201,19 @@ def daily_briefing() -> DailyBriefing:
 
 
 def weekly_review() -> WeeklyReview:
-    """Aggregated weekly summary: submitted/graded counts, upcoming deadlines, overdue count, progress."""
-    now = datetime.now(timezone.utc)
-    week_start = now - timedelta(days=now.weekday())  # Monday of current week
-    week_start_ts = int(
-        week_start.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    )
-    week_end = week_start + timedelta(days=7)
-    week_end_ts = int(
-        week_end.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    )
+    """This week (Monday to Sunday, local time): what was handed in and graded, and what is coming."""
+    monday, next_monday = week_bounds()
+    start, end = int(monday.timestamp()), int(next_monday.timestamp())
 
-    # Submitted count this week
-    submitted_count = 0
-    try:
-        assignments = get_assignments()
-        for a in assignments:
-            if a["duedate"] > 0 and week_start_ts <= a["duedate"] < week_end_ts:
-                try:
-                    status = get_assignment_status(a["id"])
-                    if status["submitted"]:
-                        submitted_count += 1
-                except Exception:
-                    pass
-    except Exception as e:
-        logger.warning(f"Failed to fetch assignments for weekly review: {e}")
+    # The summary is built on these: if they cannot be read, say so instead of reporting zeros.
+    assignments = get_assignments()
+    statuses = _statuses(assignments)
 
-    # Graded count this week (from grades)
-    graded_count = 0
-    try:
-        grades_overview = _get_course_grades_overview()
-        graded_count = sum(1 for g in grades_overview if g["grade"])
-    except Exception as e:
-        logger.warning(f"Failed to fetch grades for weekly review: {e}")
+    submitted_count = sum(1 for s in statuses.values() if start <= s["submitted_at"] < end)
+    graded_count = sum(1 for s in statuses.values() if s["graded"] and start <= s["graded_at"] < end)
+    # Due from now until the end of next week.
+    upcoming = [d for d in _upcoming(assignments, statuses) if d["duedate"] < end + 7 * DAY]
 
-    # Upcoming deadlines next week
-    upcoming_deadlines: list[UpcomingDeadline] = []
-    try:
-        all_deadlines = get_upcoming_deadlines()
-        upcoming_deadlines = [
-            d
-            for d in all_deadlines
-            if week_start_ts <= d["duedate"] < week_end_ts + 7 * 86400
-        ]
-    except Exception as e:
-        logger.warning(f"Failed to fetch deadlines for weekly review: {e}")
-
-    # Overdue count
-    overdue_count = 0
-    try:
-        overdue_count = len(get_overdue_assignments())
-    except Exception:
-        pass
-
-    # Progress summary
     progress_summary: list[CourseProgress] = []
     try:
         progress_summary = get_course_progress()
@@ -1520,12 +1221,12 @@ def weekly_review() -> WeeklyReview:
         logger.warning(f"Failed to fetch progress for weekly review: {e}")
 
     return {
-        "week_start": week_start.strftime("%Y-%m-%d"),
-        "week_end": week_end.strftime("%Y-%m-%d"),
+        "week_start": monday.date().isoformat(),
+        "week_end": (next_monday - timedelta(days=1)).date().isoformat(),
         "submitted_count": submitted_count,
         "graded_count": graded_count,
-        "upcoming_deadlines": upcoming_deadlines,
-        "overdue_count": overdue_count,
+        "upcoming_deadlines": upcoming,
+        "overdue_count": len(_overdue(assignments, statuses)),
         "progress_summary": progress_summary,
     }
 
@@ -1534,140 +1235,124 @@ def weekly_review() -> WeeklyReview:
 # Tool: ask_moodle
 # ---------------------------------------------------------------------------
 
-_QUESTION_KEYWORDS: dict[str, list[str]] = {
-    "deadlines": ["deadline", "due", "due date", "overdue", "late", "submit", "дедлайн", "завдання"],
-    "grades": ["grade", "score", "mark", "result", "gpa", "оцінк", "бал"],
-    "courses": ["course", "class", "enroll", "progress", "курс", "предмет"],
-    "assignments": ["assignment", "homework", "task", "project", "робот", "практ"],
-    "announcements": ["announcement", "news", "notice", "forum", "post", "оголошення", "новин"],
-    "schedule": ["schedule", "calendar", "event", "upcoming", "timetable", "розклад"],
-    "search": ["search", "find", "look for", "material", "resource", "знайти", "пошук"],
-}
-
 
 def ask_moodle(question: str) -> MoodleAnswer:
-    """Natural language query tool that routes to the right data sources based on the question."""
-    question_lower = question.lower()
-    data_sources_used: list[str] = []
-    relevant_items: list[dict] = []
-    answer_parts: list[str] = []
+    """Answer a question in plain words (English or Chinese) by looking in the right places.
 
-    # Determine which data sources to query
-    sources_to_fetch = set()
-    for source, keywords in _QUESTION_KEYWORDS.items():
-        if any(kw in question_lower for kw in keywords):
-            sources_to_fetch.add(source)
+    Recognises deadlines, grades, courses, assignments, announcements, schedule, exams and
+    material searches, a course named in the question, and today / tomorrow / this week / next week.
+    """
+    q = question.lower()
+    sources_used: list[str] = []
+    items: list[dict] = []
+    answer: list[str] = []
 
-    # If no specific keywords detected, provide a general overview
-    if not sources_to_fetch:
-        sources_to_fetch = {"deadlines", "courses"}
+    sources = {source for source, words in _QUESTION_KEYWORDS.items() if _mentions(q, words)}
+    window = _question_window(question)
 
-    # Fetch data from each source
-    if "deadlines" in sources_to_fetch:
+    all_courses = get_my_courses()
+    named = [c for c in all_courses if any(n.lower() in q for n in _course_names(c["fullname"]))]
+    courses = named or all_courses
+    course_ids = {c["id"] for c in courses}
+    if named:
+        answer.append("About " + ", ".join(c["fullname"] for c in named) + ".")
+    if not sources:
+        sources = {"deadlines", "assignments", "exams", "announcements"} if named else {"deadlines", "courses"}
+    if window and not sources & {"deadlines", "schedule", "assignments", "exams"}:
+        sources.add("deadlines")
+
+    def in_window(timestamp: int | None) -> bool:
+        return window is None or bool(timestamp and window[0] <= timestamp < window[1])
+
+    def attempt(source: str, fetch):
         try:
-            deadlines = get_upcoming_deadlines()
-            data_sources_used.append("upcoming_deadlines")
-            for d in deadlines[:5]:
-                relevant_items.append({"type": "deadline", "data": d})
-            if deadlines:
-                answer_parts.append(f"You have {len(deadlines)} upcoming deadline(s).")
-            else:
-                answer_parts.append("You have no upcoming deadlines.")
+            fetch()
+            sources_used.append(source)
         except Exception as e:
-            answer_parts.append(f"Could not fetch deadlines: {e}")
+            answer.append(f"Could not read {source}: {e}")
 
-    if "grades" in sources_to_fetch:
-        try:
-            grades = _get_course_grades_overview()
-            data_sources_used.append("grades_overview")
-            for g in grades:
-                if g["grade"]:
-                    relevant_items.append({"type": "grade", "data": g})
-            graded = [g for g in grades if g["grade"]]
-            if graded:
-                answer_parts.append(f"Grades available for {len(graded)} course(s).")
-        except Exception as e:
-            answer_parts.append(f"Could not fetch grades: {e}")
+    def deadlines():
+        found = [d for d in get_upcoming_deadlines()
+                 if (not named or d["course_name"] in {c["fullname"] for c in named}) and in_window(d["duedate"])]
+        items.extend({"type": "deadline", "data": d} for d in found[:10])
+        answer.append(f"{len(found)} upcoming deadline(s)." if found else "No upcoming deadlines.")
 
-    if "courses" in sources_to_fetch:
-        try:
-            courses = get_my_courses()
-            data_sources_used.append("my_courses")
-            for c in courses:
-                relevant_items.append(
-                    {
-                        "type": "course",
-                        "data": {
-                            "id": c["id"],
-                            "name": c["fullname"],
-                            "progress": c.get("progress"),
-                        },
-                    }
-                )
-            answer_parts.append(f"You are enrolled in {len(courses)} course(s).")
-        except Exception as e:
-            answer_parts.append(f"Could not fetch courses: {e}")
+    def assignments():
+        tasks = [t for t in get_actionable_tasks()
+                 if (not named or t["course"] in {c["fullname"] for c in named}) and in_window(t["duedate"] or None)]
+        open_tasks = [t for t in tasks if t["urgency"] != "recently_graded"]
+        items.extend({"type": "task", "data": t} for t in open_tasks[:10])
+        answer.append(f"{len(open_tasks)} assignment(s) to do, "
+                      f"{sum(1 for t in open_tasks if t['urgency'] == 'overdue')} overdue.")
 
-    if "assignments" in sources_to_fetch:
-        try:
-            tasks = get_actionable_tasks()
-            data_sources_used.append("actionable_tasks")
-            urgent = [t for t in tasks if t["urgency"] in ("overdue", "due_soon")]
-            if urgent:
-                relevant_items.extend([{"type": "task", "data": t} for t in urgent[:5]])
-                answer_parts.append(f"You have {len(urgent)} urgent task(s).")
-        except Exception as e:
-            answer_parts.append(f"Could not fetch assignments: {e}")
+    def grades():
+        overview = [g for g in _get_course_grades_overview() if g["courseid"] in course_ids]
+        graded = [g for g in overview if _course_grade(overview, g["courseid"])]
+        items.extend({"type": "grade", "data": g} for g in graded)
+        answer.append(f"Course totals for {len(graded)} course(s)." if graded else "No course grades yet.")
+        if named:
+            for course in named:
+                items.extend({"type": "grade_item", "data": {"course": course["fullname"], **g}}
+                             for g in _get_course_grades_detail(course["id"]))
 
-    if "announcements" in sources_to_fetch:
-        try:
-            announcements = get_course_announcements()
-            data_sources_used.append("course_announcements")
-            for a in announcements[:5]:
-                relevant_items.append({"type": "announcement", "data": a})
-            if announcements:
-                answer_parts.append(
-                    f"There are {len(announcements)} recent announcement(s)."
-                )
-        except Exception as e:
-            answer_parts.append(f"Could not fetch announcements: {e}")
+    def course_list():
+        items.extend({"type": "course", "data": {"id": c["id"], "name": c["fullname"]}} for c in courses)
+        answer.append(f"Enrolled in {len(all_courses)} course(s).")
 
-    if "schedule" in sources_to_fetch:
-        try:
-            events = get_upcoming_events()
-            data_sources_used.append("upcoming_events")
-            for e in events[:5]:
-                relevant_items.append({"type": "event", "data": e})
-            if events:
-                answer_parts.append(f"You have {len(events)} upcoming event(s).")
-        except Exception as e:
-            answer_parts.append(f"Could not fetch events: {e}")
+    def announcements():
+        found = [a for c in named for a in get_course_announcements(c["id"])] if named else get_course_announcements()
+        items.extend({"type": "announcement", "data": a} for a in found[:5])
+        answer.append(f"{len(found)} announcement(s)." if found else "No announcements.")
 
-    if "search" in sources_to_fetch:
-        # Extract a search query from the question
-        search_query = question_lower
-        for word in ["search", "find", "look for", "знайти", "пошук"]:
-            search_query = search_query.replace(word, "")
-        search_query = search_query.strip()
-        if search_query:
-            try:
-                results = search_course_materials(search_query)
-                data_sources_used.append("search")
-                for r in results[:5]:
-                    relevant_items.append({"type": "search_result", "data": r})
-                if results:
-                    answer_parts.append(f"Found {len(results)} result(s) for '{search_query}'.")
-                else:
-                    answer_parts.append(f"No results found for '{search_query}'.")
-            except Exception as e:
-                answer_parts.append(f"Could not search: {e}")
+    def schedule():
+        events = get_upcoming_events()
+        if named:
+            events = [e for e in events if any(n.lower() in (e["popupname"] + e["name"]).lower()
+                                               for c in named for n in _course_names(c["fullname"]))] or events
+        items.extend({"type": "event", "data": e} for e in events[:10])
+        answer.append(f"{len(events)} upcoming calendar event(s).")
 
-    answer_text = " ".join(answer_parts) if answer_parts else "No relevant information found."
+    def exams():
+        found = _exams(courses)
+        words = [w for w in ("期中", "期末", "小考", "midterm", "final", "quiz") if w in q]
+        if words:
+            found = [e for e in found if any(w in f"{e['name']} {e['description'] or ''}".lower() for w in words)] or found
+        items.extend({"type": "exam", "data": e} for e in found[:10])
+        answer.append(f"{len(found)} exam(s)/quiz(zes); times and rules are in each description."
+                      if found else "No quizzes on Moodle for this; exam details may be in announcements or files.")
+
+    def search():
+        query = re.sub(_QUESTION_FILLER, " ", question)
+        for word in _QUESTION_KEYWORDS["search"] + [n for c in named for n in _course_names(c["fullname"])]:
+            query = re.sub(re.escape(word), " ", query, flags=re.I)
+        keywords = _keywords(query)
+        found = []
+        for course in courses:
+            for section in get_course_content(course["id"]):
+                for module in section.get("modules") or []:
+                    text = " ".join([section.get("name") or "", module.get("name") or "", module.get("description") or "",
+                                     *[c.get("filename", "") for c in module.get("contents") or []]])
+                    score = _keyword_score(text, keywords) if keywords else 0
+                    if score >= 0.4:
+                        found.append((score, {"title": module.get("name"), "url": module.get("url"),
+                                              "section": section.get("name"), "course": course["fullname"],
+                                              "type": module.get("modname")}))
+        found.sort(key=lambda f: -f[0])
+        items.extend({"type": "search_result", "data": f} for _, f in found[:8])
+        answer.append(f"{len(found)} matching item(s) in the course materials." if found
+                      else "Nothing in the course materials matched.")
+
+    fetchers = {"deadlines": deadlines, "assignments": assignments, "grades": grades, "courses": course_list,
+                "announcements": announcements, "schedule": schedule, "exams": exams, "search": search}
+    for source, fetch in fetchers.items():
+        if source in sources:
+            attempt(source, fetch)
+
     return {
         "question": question,
-        "answer": answer_text,
-        "data_sources": data_sources_used,
-        "relevant_items": relevant_items,
+        "answer": " ".join(answer) if answer else "No relevant information found.",
+        "data_sources": sources_used,
+        "relevant_items": items,
     }
 
 
@@ -1677,153 +1362,56 @@ def ask_moodle(question: str) -> MoodleAnswer:
 
 
 def _extract_requirements_from_intro(intro: str | None) -> list[RequirementItem]:
-    """Parse assignment intro text to extract structured requirements."""
+    """Requirements in an assignment description (plain text from get_assignments), English or Chinese."""
     if not intro:
         return []
+    text = html_to_text(intro) if "<" in intro else intro
 
     requirements: list[RequirementItem] = []
-
-    # Clean HTML tags from intro
-    clean_text = re.sub(r"<[^>]+>", " ", intro)
-    clean_text = re.sub(r"\s+", " ", clean_text).strip()
-
-    # Split into sentences for analysis
-    sentences = re.split(r"(?<=[.!?])\s+", clean_text)
-
-    # Keywords for categorization
-    deliverable_keywords = [
-        "submit", "write", "create", "develop", "design", "implement", "build",
-        "prepare", "present", "report", "essay", "paper", "project", "portfolio",
-        "зда", "напиш", "створ", "розроб", "підготув", "звіт",
-    ]
-    format_keywords = [
-        "format", "length", "words", "pages", "font", "size", "spacing", "margin",
-        "apa", "mla", "chicago", "harvard", "docx", "pdf", "pptx", "zip",
-        "формат", "обсяг", "сторінк", "шрифт",
-    ]
-    constraint_keywords = [
-        "must", "should", "required", "mandatory", "must not", "do not",
-        "cannot", "limit", "maximum", "minimum", "at least", "no more than",
-        "обов'язк", "необхід", "заборон", "ліміт", "максимум", "мінімум",
-    ]
-    evaluation_keywords = [
-        "grade", "score", "rubric", "criteria", "evaluat", "assess", "mark",
-        "weight", "percent", "point", "bonus", "penalty",
-        "оцінк", "бал", "критер", "штра",
-    ]
-    deadline_keywords = [
-        "deadline", "due", "submit by", "no later than", "before",
-        "дедлайн", "до", "не пізніш",
-    ]
-
-    for sentence in sentences:
-        sentence_lower = sentence.lower()
-        if len(sentence.strip()) < 5:
-            continue
-
-        # Determine category
-        if any(kw in sentence_lower for kw in format_keywords):
-            category = "format"
-        elif any(kw in sentence_lower for kw in evaluation_keywords):
-            category = "evaluation"
-        elif any(kw in sentence_lower for kw in deadline_keywords):
-            category = "deadline"
-        elif any(kw in sentence_lower for kw in deliverable_keywords):
-            category = "deliverable"
-        elif any(kw in sentence_lower for kw in constraint_keywords):
-            category = "constraint"
-        else:
-            category = "deliverable"
-
-        # Determine priority
-        if any(kw in sentence_lower for kw in ["must", "required", "mandatory", "обов'язк"]):
+    for piece in _requirement_pieces(text):
+        lowered = piece.lower()
+        category = next((name for name, words in _CATEGORY_KEYWORDS if _mentions(lowered, words)), "information")
+        if _mentions(lowered, _NOT_NEEDED):
+            priority = "optional"
+        elif _mentions(lowered, _MUST):
             priority = "must"
-        elif any(kw in sentence_lower for kw in ["should", "recommend", "бажано"]):
+        elif _mentions(lowered, _SHOULD):
             priority = "should"
         else:
             priority = "optional"
-
-        requirements.append(
-            {
-                "requirement": sentence.strip(),
-                "category": category,
-                "priority": priority,
-                "source": "intro",
-            }
-        )
-
+        requirements.append({"requirement": piece, "category": category, "priority": priority, "source": "intro"})
     return requirements
 
 
 def analyze_assignment(assignid: int) -> AssignmentAnalysis:
     """Comprehensive analysis of an assignment: status, requirements, materials, progress."""
-    now = int(datetime.now(timezone.utc).timestamp())
+    now = now_ts()
+    assignment = _find_assignment(assignid, "analyze_assignment")
 
-    # Get assignment details
-    assignments = get_assignments()
-    assignment = next((a for a in assignments if a["id"] == assignid), None)
-    if not assignment:
-        raise MoodleAPIError("not_found", f"Assignment {assignid} not found", "analyze_assignment")
-
-    # Get submission status
-    submission_status = None
-    submitted = False
-    graded = False
     status = None
     try:
-        status_data = get_assignment_status(assignid)
-        submission_status = status_data["submission_status"]
-        submitted = status_data["submitted"]
-        graded = status_data["graded"]
+        status = get_assignment_status(assignid)
     except Exception as e:
         logger.warning(f"Could not get status for assignment {assignid}: {e}")
+    submitted = bool(status and status["submitted"])
 
-    # Calculate time remaining
     duedate = assignment["duedate"]
-    days_remaining = None
-    if duedate > 0:
-        days_remaining = (duedate - now) // 86400
-    is_overdue = duedate > 0 and duedate < now and not submitted
+    days_remaining = (duedate - now) // DAY if duedate > 0 else None
 
-    duedate_formatted = None
-    if duedate > 0:
-        duedate_formatted = datetime.fromtimestamp(duedate, tz=timezone.utc).isoformat()
-
-    # Extract requirements from intro
     intro = assignment.get("intro")
     requirements = _extract_requirements_from_intro(intro)
-    has_intro = intro is not None and len(intro.strip()) > 0
-    intro_length = len(intro) if intro else 0
 
-    # Get course progress and grade
     course_progress = None
-    course_grade = None
     try:
-        progress_data = get_course_progress(courseid=assignment["courseid"])
-        for p in progress_data:
-            if p["courseid"] == assignment["courseid"]:
-                course_progress = p["progress_percentage"]
-                break
+        course = next((c for c in get_my_courses() if c["id"] == assignment["courseid"]), None)
+        if course:
+            course_progress = _progress(course)["progress_percentage"]
     except Exception as e:
-        logger.warning(f"Could not fetch progress for course {assignment['courseid']}: {e}")
+        logger.warning(f"Could not work out progress for course {assignment['courseid']}: {e}")
 
+    materials_count = 0
     try:
-        grade_items = _get_course_grades_detail(assignment["courseid"])
-        for item in grade_items:
-            if item["grade"] and assignment["name"].lower() in item["itemname"].lower():
-                course_grade = item["grade"]
-                break
-    except Exception as e:
-        logger.warning(f"Could not fetch grades for course {assignment['courseid']}: {e}")
-
-    # Count relevant materials from course content
-    relevant_materials_count = 0
-    try:
-        content = get_course_content(assignment["courseid"])
-        for section in content:
-            for module in section.get("modules", []):
-                if module.get("contents") or module.get("url"):
-                    relevant_materials_count += 1
+        materials_count = len(_materials_for(assignment))
     except Exception as e:
         logger.warning(f"Could not fetch course content for course {assignment['courseid']}: {e}")
 
@@ -1831,20 +1419,21 @@ def analyze_assignment(assignid: int) -> AssignmentAnalysis:
         "assignment_id": assignid,
         "assignment_name": assignment["name"],
         "course_name": assignment["coursename"],
-        "status": submission_status,
+        "status": status["submission_status"] if status else None,
         "submitted": submitted,
-        "graded": graded,
+        "graded": bool(status and status["graded"]),
         "duedate": duedate,
-        "duedate_formatted": duedate_formatted,
+        "duedate_formatted": iso(duedate),
         "days_remaining": days_remaining,
-        "is_overdue": is_overdue,
-        "intro_length": intro_length,
-        "has_intro": has_intro,
+        "is_overdue": 0 < duedate < now and not submitted and not assignment["grade_only"],
+        "intro_length": len(intro) if intro else 0,
+        "has_intro": bool(intro and intro.strip()),
         "requirements_count": len(requirements),
-        "requirements": requirements[:10],  # cap at 10 for readability
-        "relevant_materials_count": relevant_materials_count,
+        "requirements": requirements[:10],
+        "relevant_materials_count": materials_count,
         "course_progress": course_progress,
-        "course_grade": course_grade,
+        # The grade of this assignment, once released.
+        "course_grade": status["grade"] if status else None,
     }
 
 
@@ -1855,74 +1444,7 @@ def analyze_assignment(assignid: int) -> AssignmentAnalysis:
 
 def extract_assignment_requirements(assignid: int) -> AssignmentRequirements:
     """Extract and structure requirements, deliverables, constraints, and evaluation criteria from an assignment."""
-    # Get assignment details
-    assignments = get_assignments()
-    assignment = next((a for a in assignments if a["id"] == assignid), None)
-    if not assignment:
-        raise MoodleAPIError("not_found", f"Assignment {assignid} not found", "extract_assignment_requirements")
-
-    intro = assignment.get("intro")
-    clean_intro = None
-    if intro:
-        clean_intro = re.sub(r"<[^>]+>", " ", intro)
-        clean_intro = re.sub(r"\s+", " ", clean_intro).strip()
-
-    # Extract all requirements
-    all_requirements = _extract_requirements_from_intro(intro)
-
-    # Categorize into specific lists
-    deliverables: list[str] = []
-    constraints: list[str] = []
-    evaluation_criteria: list[str] = []
-    deadlines: list[str] = []
-
-    for req in all_requirements:
-        text = req["requirement"]
-        if req["category"] == "deliverable":
-            deliverables.append(text)
-        elif req["category"] == "constraint":
-            constraints.append(text)
-        elif req["category"] == "evaluation":
-            evaluation_criteria.append(text)
-        elif req["category"] == "deadline":
-            deadlines.append(text)
-
-    # Add the formal due date as a deadline if present
-    if assignment["duedate"] > 0:
-        duedate_str = datetime.fromtimestamp(assignment["duedate"], tz=timezone.utc).isoformat()
-        deadlines.append(f"Official due date: {duedate_str}")
-
-    # If we found no structured deliverables but have intro, create a general one
-    if not deliverables and clean_intro:
-        deliverables.append("Complete the assignment as described")
-
-    # Build a summary
-    summary_parts: list[str] = []
-    if deliverables:
-        summary_parts.append(f"Deliverables: {len(deliverables)}")
-    if constraints:
-        summary_parts.append(f"Constraints: {len(constraints)}")
-    if evaluation_criteria:
-        summary_parts.append(f"Evaluation criteria: {len(evaluation_criteria)}")
-    if deadlines:
-        summary_parts.append(f"Deadlines: {len(deadlines)}")
-
-    summary = f"Assignment '{assignment['name']}' in {assignment['coursename']}"
-    if summary_parts:
-        summary += " — " + ", ".join(summary_parts)
-
-    return {
-        "assignment_id": assignid,
-        "assignment_name": assignment["name"],
-        "course_name": assignment["coursename"],
-        "intro": clean_intro,
-        "requirements": all_requirements,
-        "deliverables": deliverables,
-        "constraints": constraints,
-        "evaluation_criteria": evaluation_criteria,
-        "deadlines": deadlines,
-        "summary": summary,
-    }
+    return _requirements_for(_find_assignment(assignid, "extract_assignment_requirements"))
 
 
 # ---------------------------------------------------------------------------
@@ -1930,116 +1452,32 @@ def extract_assignment_requirements(assignid: int) -> AssignmentRequirements:
 # ---------------------------------------------------------------------------
 
 
-def _compute_relevance_score(text: str, keywords: list[str]) -> float:
-    """Compute a simple relevance score based on keyword matches in text."""
-    if not text:
-        return 0.0
-    text_lower = text.lower()
-    matches = sum(1 for kw in keywords if kw in text_lower)
-    if matches == 0:
-        return 0.0
-    # Normalize: more matches = higher score, capped at 1.0
-    return min(matches / max(len(keywords), 1), 1.0)
-
-
-def _extract_keywords_from_name(name: str) -> list[str]:
-    """Extract meaningful keywords from an assignment name for search."""
-    # Remove common filler words
-    stop_words = {
-        "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
-        "of", "with", "by", "from", "is", "are", "was", "were", "be", "been",
-        "being", "have", "has", "had", "do", "does", "did", "will", "would",
-        "could", "should", "may", "might", "shall", "can", "this", "that",
-        "these", "those", "it", "its", "not", "no", "lab", "hw", "homework",
-        "task", "assignment", "project", "work", "exercise", "lesson",
-        "лаб", "практ", "завдання", "робота",
-    }
-    # Split on spaces and punctuation, keep words > 2 chars
-    words = re.findall(r"[a-zA-Zа-яА-ЯіІєЄїЇґҐ]{3,}", name)
-    return [w.lower() for w in words if w.lower() not in stop_words]
-
-
 def find_relevant_materials(assignid: int) -> RelevantMaterials:
-    """Find course content and search results relevant to an assignment."""
-    # Get assignment details
-    assignments = get_assignments()
-    assignment = next((a for a in assignments if a["id"] == assignid), None)
-    if not assignment:
-        raise MoodleAPIError("not_found", f"Assignment {assignid} not found", "find_relevant_materials")
+    """Course materials for an assignment, nearest first, plus matches for its name in all courses."""
+    assignment = _find_assignment(assignid, "find_relevant_materials")
 
-    courseid = assignment["courseid"]
-    keywords = _extract_keywords_from_name(assignment["name"])
-    # Also extract keywords from the intro if available
-    if assignment.get("intro"):
-        intro_clean = re.sub(r"<[^>]+>", " ", assignment["intro"])
-        intro_words = re.findall(r"[a-zA-Zа-яА-ЯіІєЄїЇґҐ]{3,}", intro_clean)
-        intro_keywords = [w.lower() for w in intro_words[:20]]  # top 20 words from intro
-        # Merge with name keywords, prioritizing name
-        all_keywords = list(dict.fromkeys(keywords + intro_keywords))
-    else:
-        all_keywords = keywords
-
-    # --- Course content items ---
     content_items: list[MaterialItem] = []
     try:
-        sections = get_course_content(courseid)
-        for section in sections:
-            section_name = section.get("name", "")
-            for module in section.get("modules", []):
-                # Compute relevance
-                mod_name = module.get("name", "")
-                mod_text = f"{section_name} {mod_name}"
-                score = _compute_relevance_score(mod_text, all_keywords)
+        content_items = _materials_for(assignment)
+    except MoodleAPIError as e:
+        logger.warning(f"Could not fetch course content for course {assignment['courseid']}: {e}")
 
-                # Also check module contents for extra relevance
-                contents = module.get("contents")
-                if contents:
-                    for c in contents:
-                        fname = c.get("filename", "")
-                        if fname:
-                            score = max(score, _compute_relevance_score(fname, all_keywords))
-
-                # Include items with any relevance or all items if we have no keywords
-                if score > 0 or not all_keywords:
-                    item_type = module.get("modname", "unknown")
-                    content_items.append(
-                        {
-                            "title": mod_name or section_name,
-                            "type": item_type,
-                            "course_name": assignment["coursename"],
-                            "relevance_score": round(score, 2),
-                            "url": module.get("url"),
-                            "description": None,
-                            "section": section_name,
-                        }
-                    )
-    except Exception as e:
-        logger.warning(f"Could not fetch course content for course {courseid}: {e}")
-
-    # Sort by relevance (highest first)
-    content_items.sort(key=lambda x: x["relevance_score"], reverse=True)
-
-    # Limit to top 20 most relevant items
-    content_items = content_items[:20]
-
-    # --- Search results from Moodle search ---
+    # Matches for the assignment's name in every course, for names such as "Chapter 6 project". Only
+    # English words are searched: a search needs all of them, which Chinese character pairs rarely meet.
     search_results: list[MaterialItem] = []
+    keywords = [k for k in _keywords(assignment["name"]) if k.isascii() and not re.fullmatch(r"[a-z]+\d+", k)]
     if keywords:
+        seen = {item["url"] for item in content_items}
         try:
-            # Search using assignment name keywords
-            search_query = " ".join(keywords[:5])  # Use top 5 keywords
-            raw_results = search_course_materials(search_query)
-            for r in raw_results[:10]:
-                # Compute relevance of search result to assignment
-                score = _compute_relevance_score(
-                    f"{r.get('title', '')} {r.get('content', '')}", all_keywords
-                )
+            for r in search_course_materials(" ".join(keywords[:3]))[:10]:
+                if r.get("url") in seen:
+                    continue
                 search_results.append(
                     {
                         "title": r.get("title", ""),
                         "type": "search_result",
                         "course_name": r.get("course_name") or assignment["coursename"],
-                        "relevance_score": round(score, 2),
+                        "relevance_score": round(_keyword_score(r.get("title", ""), keywords), 2),
                         "url": r.get("url"),
                         "description": r.get("content"),
                         "section": None,
@@ -2048,15 +1486,13 @@ def find_relevant_materials(assignid: int) -> RelevantMaterials:
         except Exception as e:
             logger.warning(f"Could not search course materials: {e}")
 
-    total_count = len(content_items) + len(search_results)
-
     return {
         "assignment_id": assignid,
         "assignment_name": assignment["name"],
         "course_name": assignment["coursename"],
         "course_content_items": content_items,
         "search_results": search_results,
-        "total_count": total_count,
+        "total_count": len(content_items) + len(search_results),
     }
 
 
@@ -2067,154 +1503,8 @@ def find_relevant_materials(assignid: int) -> RelevantMaterials:
 
 def decompose_task(assignid: int) -> TaskDecomposition:
     """Break down an assignment into subtasks with estimated effort and dependencies."""
-    # Get assignment details
-    assignments = get_assignments()
-    assignment = next((a for a in assignments if a["id"] == assignid), None)
-    if not assignment:
-        raise MoodleAPIError("not_found", f"Assignment {assignid} not found", "decompose_task")
-
-    # Get requirements for more context
-    requirements_data = extract_assignment_requirements(assignid)
-    deliverables = requirements_data["deliverables"]
-    constraints = requirements_data["constraints"]
-    intro = requirements_data.get("intro") or ""
-
-    # Get course content to understand what topics are covered
-    section_names: list[str] = []
-    try:
-        sections = get_course_content(assignment["courseid"])
-        section_names = [s.get("name", "") for s in sections if s.get("name")]
-    except Exception:
-        pass
-
-    subtasks: list[SubTask] = []
-    subtask_id = 0
-
-    # Phase 1: Understanding
-    subtask_id += 1
-    subtasks.append(
-        {
-            "id": "1",
-            "title": "Understand the assignment",
-            "description": f"Read and analyze the assignment description for '{assignment['name']}'. Identify all requirements, deliverables, and constraints.",
-            "estimated_effort": "low",
-            "dependencies": [],
-            "category": "research",
-        }
-    )
-
-    # Phase 2: Research — based on course content topics
-    if section_names:
-        subtask_id += 1
-        topic_list = ", ".join(section_names[:5])
-        subtasks.append(
-            {
-                "id": "2",
-                "title": "Review course materials",
-                "description": f"Study relevant course sections: {topic_list}. Take notes on key concepts related to the assignment.",
-                "estimated_effort": "medium",
-                "dependencies": ["1"],
-                "category": "research",
-            }
-        )
-
-    # Phase 3: Plan — based on deliverables
-    subtask_id += 1
-    plan_id = str(subtask_id)
-    subtasks.append(
-        {
-            "id": plan_id,
-            "title": "Create a work plan",
-            "description": "Outline the structure and approach for completing the assignment. Define milestones and allocate time.",
-            "estimated_effort": "low",
-            "dependencies": ["1"],
-            "category": "review",
-        }
-    )
-
-    # Phase 4: Implementation — one subtask per deliverable
-    impl_base_id = subtask_id + 1
-    impl_dependencies = [plan_id]
-    if section_names:
-        impl_dependencies.append("2")
-
-    for i, deliverable in enumerate(deliverables[:5], start=1):
-        sub_id = f"{3 + i}"
-        subtasks.append(
-            {
-                "id": sub_id,
-                "title": f"Complete: {deliverable[:60]}{'...' if len(deliverable) > 60 else ''}",
-                "description": f"Work on deliverable: {deliverable}. Follow the format and quality requirements specified in the assignment.",
-                "estimated_effort": "high",
-                "dependencies": list(impl_dependencies),
-                "category": "writing",
-            }
-        )
-        impl_dependencies = [sub_id]  # next deliverable depends on previous
-
-    # Phase 5: Review and refinement
-    review_id = str(len(subtasks) + 1)
-    last_impl_id = subtasks[-1]["id"] if len(subtasks) > 3 else plan_id
-    subtasks.append(
-        {
-            "id": review_id,
-            "title": "Review and refine",
-            "description": "Review all deliverables against the requirements and constraints. Check for completeness and quality.",
-            "estimated_effort": "medium",
-            "dependencies": [last_impl_id],
-            "category": "review",
-        }
-    )
-
-    # Phase 6: Submit
-    submit_id = str(len(subtasks) + 1)
-    subtasks.append(
-        {
-            "id": submit_id,
-            "title": "Submit the assignment",
-            "description": f"Prepare final submission and upload to Moodle before the deadline. Assignment ID: {assignid}.",
-            "estimated_effort": "low",
-            "dependencies": [review_id],
-            "category": "submission",
-        }
-    )
-
-    # Determine critical path (longest chain of dependencies)
-    critical_path: list[str] = []
-    current_id = "1"
-    while current_id:
-        critical_path.append(current_id)
-        # Find the next subtask that depends on current
-        next_deps = [s for s in subtasks if current_id in s["dependencies"]]
-        if next_deps:
-            # Pick the one with highest effort
-            effort_order = {"high": 0, "medium": 1, "low": 2}
-            next_dep = min(next_deps, key=lambda s: effort_order.get(s["estimated_effort"], 1))
-            current_id = next_dep["id"]
-        else:
-            break
-
-    # Estimate total effort
-    effort_counts = {"high": 0, "medium": 0, "low": 0}
-    for s in subtasks:
-        effort_counts[s["estimated_effort"]] = effort_counts.get(s["estimated_effort"], 0) + 1
-
-    if effort_counts["high"] >= 3:
-        estimated_total_effort = "high"
-    elif effort_counts["high"] >= 1 or effort_counts["medium"] >= 2:
-        estimated_total_effort = "medium"
-    else:
-        estimated_total_effort = "low"
-
-    return {
-        "assignment_id": assignid,
-        "assignment_name": assignment["name"],
-        "course_name": assignment["coursename"],
-        "total_subtasks": len(subtasks),
-        "subtasks": subtasks,
-        "critical_path": critical_path,
-        "estimated_total_effort": estimated_total_effort,
-    }
+    assignment = _find_assignment(assignid, "decompose_task")
+    return _decompose(assignment, _requirements_for(assignment), _safe_materials(assignment))
 
 
 # ---------------------------------------------------------------------------
@@ -2224,111 +1514,77 @@ def decompose_task(assignid: int) -> TaskDecomposition:
 
 def create_implementation_plan(assignid: int) -> ImplementationPlan:
     """Create a step-by-step implementation plan for completing an assignment."""
-    now = int(datetime.now(timezone.utc).timestamp())
-
-    # Get assignment details
-    assignments = get_assignments()
-    assignment = next((a for a in assignments if a["id"] == assignid), None)
-    if not assignment:
-        raise MoodleAPIError("not_found", f"Assignment {assignid} not found", "create_implementation_plan")
-
+    now = now_ts()
+    assignment = _find_assignment(assignid, "create_implementation_plan")
     duedate = assignment["duedate"]
-    duedate_formatted = None
-    if duedate > 0:
-        duedate_formatted = datetime.fromtimestamp(duedate, tz=timezone.utc).isoformat()
+    remaining = duedate - now if duedate > 0 else None
+    days_remaining = remaining // DAY if remaining is not None else None
 
-    days_remaining = None
-    if duedate > 0:
-        days_remaining = (duedate - now) // 86400
+    materials = _safe_materials(assignment)
+    requirements = _requirements_for(assignment)
+    decomposition = _decompose(assignment, requirements, materials)
 
-    # Get task decomposition
-    decomposition = decompose_task(assignid)
-
-    # Get relevant materials for resource references
-    materials: list[MaterialItem] = []
-    try:
-        materials_data = find_relevant_materials(assignid)
-        materials = materials_data["course_content_items"][:5]  # top 5 most relevant
-    except Exception as e:
-        logger.warning(f"Could not fetch materials for plan: {e}")
-
-    # Build plan steps from decomposition subtasks
-    steps: list[PlanStep] = []
-    step_number = 0
-
-    # Duration estimates based on effort and time available
-    if days_remaining is not None and days_remaining > 0:
-        # Distribute time across steps
-        if days_remaining <= 1:
-            duration_map = {"high": "1-2 hours", "medium": "30-60 minutes", "low": "15-30 minutes"}
-        elif days_remaining <= 3:
-            duration_map = {"high": "3-5 hours", "medium": "1-3 hours", "low": "30-60 minutes"}
-        elif days_remaining <= 7:
-            duration_map = {"high": "5-10 hours", "medium": "2-4 hours", "low": "1-2 hours"}
-        else:
-            duration_map = {"high": "1-3 days", "medium": "4-8 hours", "low": "1-2 hours"}
-    else:
+    if remaining is None or remaining <= 0:
         duration_map = {"high": "5-10 hours", "medium": "2-4 hours", "low": "1-2 hours"}
+    elif remaining < 2 * DAY:
+        duration_map = {"high": "1-2 hours", "medium": "30-60 minutes", "low": "15-30 minutes"}
+    elif remaining < 4 * DAY:
+        duration_map = {"high": "3-5 hours", "medium": "1-3 hours", "low": "30-60 minutes"}
+    elif remaining < 8 * DAY:
+        duration_map = {"high": "5-10 hours", "medium": "2-4 hours", "low": "1-2 hours"}
+    else:
+        duration_map = {"high": "1-3 days", "medium": "4-8 hours", "low": "1-2 hours"}
 
-    for subtask in decomposition["subtasks"]:
-        step_number += 1
-
-        # Find relevant materials for this step's category
-        step_resources: list[str] = []
-        if subtask["category"] == "research":
-            step_resources = [m["title"] for m in materials[:3]]
+    titles = [m["title"] for m in materials]
+    steps: list[PlanStep] = []
+    for number, subtask in enumerate(decomposition["subtasks"], start=1):
+        if subtask["title"] == "Review course materials":
+            resources = titles[:5]
         elif subtask["category"] == "writing":
-            step_resources = [m["title"] for m in materials[:2]]
-
+            resources = titles[:2]
+        else:
+            resources = []
         steps.append(
             {
-                "step_number": step_number,
+                "step_number": number,
                 "title": subtask["title"],
                 "description": subtask["description"],
                 "subtask_ids": [subtask["id"]],
                 "estimated_duration": duration_map.get(subtask["estimated_effort"], "1-2 hours"),
-                "resources": step_resources,
+                "resources": resources,
             }
         )
 
-    # Build milestones from critical path
     milestones: list[str] = []
-    critical_path = decomposition["critical_path"]
-    for i, cp_id in enumerate(critical_path):
-        cp_task = next((s for s in decomposition["subtasks"] if s["id"] == cp_id), None)
-        if cp_task:
-            if i == 0:
-                milestones.append(f"✓ Start: {cp_task['title']}")
-            elif i == len(critical_path) - 1:
-                milestones.append(f"🎯 Final: {cp_task['title']}")
-            else:
-                milestones.append(f"→ Checkpoint: {cp_task['title']}")
+    path = decomposition["critical_path"]
+    for i, step_id in enumerate(path):
+        task = next((s for s in decomposition["subtasks"] if s["id"] == step_id), None)
+        if task:
+            label = "Start" if i == 0 else "Final" if i == len(path) - 1 else "Checkpoint"
+            milestones.append(f"{label}: {task['title']}")
 
-    # Identify risk factors
     risk_factors: list[str] = []
-    if days_remaining is not None:
-        if days_remaining < 0:
-            risk_factors.append(f"Assignment is overdue by {abs(days_remaining)} day(s)")
-        elif days_remaining <= 1:
-            risk_factors.append("Very tight deadline — less than 1 day remaining")
-        elif days_remaining <= 3:
-            risk_factors.append("Short deadline — prioritize critical path tasks")
-
+    if remaining is not None:
+        if remaining < 0:
+            risk_factors.append(f"The assignment is {_time_left(remaining)}")
+        elif remaining < DAY:
+            risk_factors.append(f"Very tight deadline: {_time_left(remaining)}")
+        elif remaining < 3 * DAY:
+            risk_factors.append(f"Short deadline ({_time_left(remaining)}): do the critical path first")
     if not assignment.get("intro") or len(assignment.get("intro") or "") < 50:
-        risk_factors.append("Assignment description is minimal — clarify requirements with instructor")
-
+        risk_factors.append("The description on Moodle is short: check the course materials and announcements, "
+                            "or ask the teacher")
     if decomposition["estimated_total_effort"] == "high":
-        risk_factors.append("High overall effort required — start early and allocate sufficient time")
-
+        risk_factors.append("A lot of work: start early")
     if not materials:
-        risk_factors.append("Limited course materials found — may need external resources")
+        risk_factors.append("No course materials found near this assignment")
 
     return {
         "assignment_id": assignid,
         "assignment_name": assignment["name"],
         "course_name": assignment["coursename"],
         "duedate": duedate,
-        "duedate_formatted": duedate_formatted,
+        "duedate_formatted": iso(duedate),
         "days_remaining": days_remaining,
         "total_steps": len(steps),
         "steps": steps,
@@ -2337,6 +1593,596 @@ def create_implementation_plan(assignid: int) -> ImplementationPlan:
     }
 
 
-if __name__ == "__main__":
-    upcoming_events = get_upcoming_events()
-    to_json_file(upcoming_events, "upcoming_events.json")
+# ---------------------------------------------------------------------------
+# Helpers: assignment status
+# ---------------------------------------------------------------------------
+
+
+def _statuses(assignments: list[Assignment]) -> dict[int, AssignmentStatus]:
+    """Submission status of each assignment that takes submissions, a few requests at a time.
+
+    An assignment whose status cannot be read is left out. If none can be read because the
+    connection or the token is bad, that error is raised, so it is not mistaken for "nothing to do".
+    """
+    wanted = [a for a in assignments if not a["grade_only"]]
+    if not wanted:
+        return {}
+
+    def one(assign):
+        try:
+            return assign["id"], get_assignment_status(assign["id"]), None
+        except MoodleAPIError as e:
+            logger.warning(f"Could not get status for assignment {assign['id']}: {e}")
+            return assign["id"], None, e
+
+    with ThreadPoolExecutor(max_workers=min(STATUS_WORKERS, len(wanted))) as pool:
+        results = list(pool.map(one, wanted))
+    statuses = {assignid: status for assignid, status, _ in results if status is not None}
+    errors = [error for _, _, error in results if error is not None]
+    if errors and not statuses and errors[0].error_code in CONNECTION_ERRORS:
+        raise errors[0]
+    return statuses
+
+
+def _deadline(assign: Assignment, status: AssignmentStatus | None) -> UpcomingDeadline:
+    return {
+        "assignment_id": assign["id"],
+        "assignment_name": assign["name"],
+        "course_name": assign["coursename"],
+        "duedate": assign["duedate"],
+        "duedate_formatted": iso(assign["duedate"]),
+        "submitted": bool(status and status["submitted"]),
+        "submission_status": status["submission_status"] if status else None,
+    }
+
+
+def _upcoming(assignments: list[Assignment], statuses: dict[int, AssignmentStatus]) -> list[UpcomingDeadline]:
+    now = now_ts()
+    result = [_deadline(a, statuses.get(a["id"])) for a in assignments
+              if not a["grade_only"] and a["duedate"] > now]
+    result.sort(key=lambda d: d["duedate"])
+    return result
+
+
+def _overdue(assignments: list[Assignment], statuses: dict[int, AssignmentStatus]) -> list[OverdueAssignment]:
+    now = now_ts()
+    overdue: list[OverdueAssignment] = []
+    for assign in assignments:
+        status = statuses.get(assign["id"])
+        if assign["grade_only"] or not 0 < assign["duedate"] < now or not status or status["submitted"]:
+            continue
+        overdue.append(
+            {
+                "id": assign["id"],
+                "name": assign["name"],
+                "course": assign["coursename"],
+                "duedate": assign["duedate"],
+                "duedate_formatted": iso(assign["duedate"]),
+                "days_overdue": (now - assign["duedate"]) // DAY,
+                "submission_status": status["submission_status"],
+            }
+        )
+    overdue.sort(key=lambda x: x["duedate"])
+    return overdue
+
+
+def _recent_grades(assignments: list[Assignment], statuses: dict[int, AssignmentStatus], since: int) -> list[RecentGrade]:
+    grades: list[RecentGrade] = []
+    for assign in assignments:
+        status = statuses.get(assign["id"])
+        if status and status["graded"] and status["graded_at"] >= since:
+            grades.append(
+                {
+                    "assignment_id": assign["id"],
+                    "name": assign["name"],
+                    "course": assign["coursename"],
+                    "grade": status["grade"],
+                    "graded_at": status["graded_at"],
+                    "graded_at_formatted": iso(status["graded_at"]),
+                }
+            )
+    grades.sort(key=lambda g: g["graded_at"], reverse=True)
+    return grades
+
+
+def _course_grade(overview: list[CourseGrade], courseid: int) -> str | None:
+    for g in overview:
+        if g["courseid"] == courseid and g["grade"] and g["grade"].strip() not in ("-", ""):
+            return g["grade"]
+    return None
+
+
+def _tasks(assignments: list[Assignment], statuses: dict[int, AssignmentStatus]) -> list[ActionableTask]:
+    now = now_ts()
+    recent = now - RECENTLY_GRADED_DAYS * DAY
+    tasks: list[ActionableTask] = []
+
+    for assign in assignments:
+        status = statuses.get(assign["id"])
+        if assign["grade_only"] or not status:
+            continue
+        duedate = assign["duedate"]
+
+        if not status["submitted"]:
+            if duedate > 0 and duedate < now:
+                urgency = "overdue"
+            elif duedate > 0 and duedate - now < DUE_SOON_DAYS * DAY:
+                urgency = "due_soon"
+            elif duedate > 0:
+                urgency = "upcoming"
+            else:
+                urgency = "no_due_date"
+            task_status = status["submission_status"] or "not_started"
+        elif status["graded"] and status["graded_at"] >= recent:
+            urgency = "recently_graded"
+            task_status = "graded"
+        else:
+            continue  # submitted, and either waiting for a grade or graded a while ago
+
+        tasks.append(
+            {
+                "id": assign["id"],
+                "name": assign["name"],
+                "course": assign["coursename"],
+                "duedate": duedate,
+                "duedate_formatted": iso(duedate),
+                "status": task_status,
+                "urgency": urgency,
+                "type": "assignment",
+            }
+        )
+
+    urgency_order = {"overdue": 0, "due_soon": 1, "upcoming": 2, "recently_graded": 3, "no_due_date": 4}
+    tasks.sort(key=lambda t: (urgency_order.get(t["urgency"], 99),
+                              t["duedate"] if t["duedate"] > 0 else float("inf")))
+    return tasks
+
+
+# ---------------------------------------------------------------------------
+# Helpers: course contents and progress
+# ---------------------------------------------------------------------------
+
+
+def _raw_contents(courseid: int) -> list[dict]:
+    """core_course_get_contents with every field (file times, completion state)."""
+    return get_moodle_api_data(APIFunction.core_course_get_contents, params={"courseid": str(courseid)}) or []
+
+
+def _modules(sections: list[dict]) -> dict[int, dict]:
+    return {m["id"]: m for section in sections for m in section.get("modules") or [] if "id" in m}
+
+
+def _tracked_completion(sections: list[dict]) -> tuple[int, int]:
+    """(completed, tracked) activities from Moodle's activity completion, as on the course page."""
+    completed = tracked = 0
+    for section in sections:
+        for module in section.get("modules") or []:
+            data = module.get("completiondata") or {}
+            enabled = module.get("completion", data.get("hascompletion"))
+            if not enabled or not data or data.get("istrackeduser") is False or not module.get("uservisible", True):
+                continue
+            tracked += 1
+            if data.get("state") in (1, 2):  # COMPLETION_COMPLETE, COMPLETION_COMPLETE_PASS
+                completed += 1
+    return completed, tracked
+
+
+def _progress(course: Course, assignments: list[Assignment] | None = None,
+              statuses: dict[int, AssignmentStatus] | None = None,
+              sections: list[dict] | None = None) -> CourseProgress:
+    """Progress from activity completion if the course tracks it, else the share of assignments handed in."""
+    cid = course["id"]
+    if sections is None:
+        sections = _raw_contents(cid)
+    completed, total = _tracked_completion(sections)
+    basis = "activity completion" if total else None
+
+    if not total:
+        if assignments is None:
+            assignments = get_assignments(courseids=[cid])
+        own = [a for a in assignments if a["courseid"] == cid and not a["grade_only"]]
+        if statuses is None or any(a["id"] not in statuses for a in own):
+            statuses = {**(statuses or {}), **_statuses(own)}
+        counted = [a for a in own if a["id"] in statuses]
+        total = len(counted)
+        completed = sum(1 for a in counted if statuses[a["id"]]["submitted"])
+        basis = "assignments submitted" if total else None
+
+    return {
+        "courseid": cid,
+        "coursename": course["fullname"],
+        "progress_percentage": round(completed / total * 100, 1) if total else course.get("progress"),
+        "completed_activities": completed,
+        "total_activities": total,
+        "basis": basis,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helpers: assignments, keywords and materials
+# ---------------------------------------------------------------------------
+
+
+_CJK = "㐀-䶿一-鿿豈-﫿"
+
+_STOP_WORDS = {
+    "the", "and", "but", "for", "with", "from", "are", "was", "were", "been", "being",
+    "have", "has", "had", "does", "did", "will", "would", "could", "should", "may", "might",
+    "shall", "can", "this", "that", "these", "those", "its", "not", "lab", "homework",
+    "task", "assignment", "project", "work", "exercise", "lesson", "please", "your", "you",
+    "due", "date", "total", "pts", "points", "submit", "upload", "file", "files",
+}
+
+_STOP_BIGRAMS = {
+    "作業", "繳交", "同學", "各位", "請於", "上傳", "檔案", "期限", "以下", "本次", "老師", "助教",
+    "一下", "什麼", "時候", "哪些", "可以", "我的", "幫我", "請問", "是否", "有沒", "沒有", "知道",
+    "學期", "本學", "時間", "日期", "繳交", "前繳", "交期", "截止", "總分",
+}
+
+# Activity types that hold something to read or watch.
+MATERIAL_TYPES = {"resource", "url", "page", "folder", "book", "imscp", "label"}
+
+# A numbered item: "一、", "（二）", "(3)"; at the start of a line also "1." and "2、".
+_INLINE_ENUMERATOR = r"(?:[一二三四五六七八九十]+、|[（(](?:[一二三四五六七八九十]{1,3}|\d{1,2})[）)])"
+
+_ENUMERATOR = r"(?:[一二三四五六七八九十]+[、.．]|[（(](?:[一二三四五六七八九十]{1,3}|\d{1,2})[）)]|\d{1,2}[.、．)](?!\d))"
+
+_CATEGORY_KEYWORDS = [
+    # Checked in this order; the first list with a match decides.
+    ("constraint", ["must not", "do not", "don't", "cannot", "not allowed", "prohibited", "plagiar",
+                    "嚴禁", "禁止", "不得", "不可", "不能", "抄襲", "заборон"]),
+    ("evaluation", ["grade", "score", "rubric", "criteria", "evaluat", "assess", "weight", "percent",
+                    "point", "pts", "bonus", "penalty",
+                    "評分", "配分", "佔分", "占分", "計分", "分計算", "扣分", "加分", "分數", "成績", "總分",
+                    "比重", "評量", "оцінк", "бал", "критер", "штра"]),
+    ("format", ["format", "length", "words", "pages", "font", "spacing", "margin", "apa", "mla",
+                "docx", "pdf", "pptx", "zip", "filename",
+                "格式", "檔名", "命名", "頁數", "字數", "字體", "字型", "行距", "邊界", "版面", "封面",
+                "排版", "引用", "參考文獻", "формат", "обсяг", "сторінк", "шрифт"]),
+    ("deadline", ["deadline", "due", "no later than", "late",
+                  "期限", "截止", "到期", "逾期", "遲交", "補交", "дедлайн", "не пізніш"]),
+    ("constraint", ["must", "required", "mandatory", "limit", "maximum", "minimum", "at least", "no more than",
+                    "必須", "務必", "一律", "僅", "只接受", "限制", "至少", "最多", "不超過",
+                    "обов'язк", "необхід", "ліміт", "максимум", "мінімум"]),
+    ("deliverable", ["submit", "write", "create", "develop", "design", "implement", "build", "prepare",
+                     "present", "report", "essay", "paper", "project", "portfolio", "upload",
+                     "繳交", "上傳", "撰寫", "完成", "製作", "實作", "報告", "程式", "簡報", "提交", "設計",
+                     "зда", "напиш", "створ", "розроб", "підготув", "звіт"]),
+]
+
+_MUST = ["must", "required", "mandatory", "必須", "務必", "一律", "不得", "禁止", "嚴禁", "不可", "不能",
+         "僅接受", "只接受", "僅限", "obov'язк", "обов'язк"]
+
+_NOT_NEEDED = ["無須", "無需", "不需", "不必", "optional", "可選"]
+
+_SHOULD = ["should", "recommend", "建議", "盡量", "儘量", "最好", "鼓勵", "бажано"]
+
+
+def _find_assignment(assignid: int, tool: str) -> Assignment:
+    assignment = next((a for a in get_assignments() if a["id"] == assignid), None)
+    if not assignment:
+        raise MoodleAPIError("not_found", f"Assignment {assignid} not found", tool)
+    return assignment
+
+
+_CJK_DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
+
+
+def _cjk_number(numeral: str) -> int | None:
+    """一 to 九十九 (and plain digits) as an int."""
+    if numeral.isdigit():
+        return int(numeral)
+    if "十" in numeral:
+        tens, _, ones = numeral.partition("十")
+        value = (_CJK_DIGITS.get(tens, 0) if tens else 1) * 10 + (_CJK_DIGITS.get(ones, 0) if ones else 0)
+        return value if all(c in _CJK_DIGITS for c in tens + ones) else None
+    return _CJK_DIGITS.get(numeral) if len(numeral) == 1 else None
+
+
+def _normalize(text: str) -> str:
+    """Lower case, with chapter numbers written one way: 第六章 / Ch. 6 / CH6 -> "chapter 6"."""
+    def chapter(match):
+        number = _cjk_number(match.group(1))
+        return f" chapter {number} " if number is not None else match.group(0)
+
+    lowered = re.sub(r"第\s*([零一二三四五六七八九十\d]{1,3})\s*章", chapter, text.lower())
+    return re.sub(r"\bch(?:apter|ap)?\.?\s*(\d{1,2})\b", chapter, lowered)
+
+
+def _keywords(text: str | None, limit: int = 30) -> list[str]:
+    """Search terms in a name or text: English words (3+ letters) and Chinese character pairs."""
+    if not text:
+        return []
+    lowered = _normalize(text)
+    # "第六章", "Ch. 6" and "chapter 6" are one search term.
+    found: list[str] = re.findall(r"chapter \d+", lowered)
+    lowered = re.sub(r"chapter \d+", " ", lowered)
+    for word in re.findall(r"[a-z][a-z0-9]{2,}", lowered):
+        if word not in _STOP_WORDS:
+            found.append(word)
+    for run in re.findall(f"[{_CJK}]+", lowered):
+        pairs = [run] if len(run) <= 2 else [run[i:i + 2] for i in range(len(run) - 1)]
+        found.extend(p for p in pairs if len(p) == 2 and p not in _STOP_BIGRAMS)
+    return list(dict.fromkeys(found))[:limit]
+
+
+def _keyword_score(text: str, keywords: list[str]) -> float:
+    """0..1: how many of the keywords appear in the text (five hits count as a full match)."""
+    if not text or not keywords:
+        return 0.0
+    lowered = _normalize(text)
+    hits = sum(1 for kw in keywords if kw in lowered)
+    return min(hits / min(len(keywords), 5), 1.0)
+
+
+def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem]:
+    """Course materials for an assignment: those near it in the course, and those that share its words.
+
+    Teachers put an assignment in the week it is set, so the slides and handouts of that week
+    and the weeks before it come first; words in the assignment's name and description add to it.
+    """
+    sections = _raw_contents(assignment["courseid"])
+    name_keywords = _keywords(assignment["name"])
+    intro_keywords = [k for k in _keywords(assignment.get("intro"), 20) if k not in name_keywords]
+
+    home = next((i for i, section in enumerate(sections) for m in section.get("modules") or []
+                 if m.get("modname") == "assign" and m.get("instance") == assignment["id"]), None)
+
+    items: list[tuple[float, int, MaterialItem]] = []
+    order = 0
+    for index, section in enumerate(sections):
+        section_name = section.get("name") or ""
+        for module in section.get("modules") or []:
+            if module.get("modname") not in MATERIAL_TYPES or module.get("uservisible") is False:
+                continue
+            order += 1
+            name = _text(module.get("name"), plain=True) or ""
+            filenames = " ".join(c.get("filename", "") for c in module.get("contents") or [] if isinstance(c, dict))
+            text = f"{section_name} {name} {filenames} {html_to_text(module.get('description')) or ''}"
+            words = 0.7 * _keyword_score(text, name_keywords) + 0.3 * _keyword_score(text, intro_keywords)
+            if home is None:
+                score = words
+            else:
+                distance = home - index  # weeks before the assignment count more than weeks after it
+                nearness = 1 / (1 + distance) if distance >= 0 else 0.25 / (1 - distance)
+                score = 0.6 * nearness + 0.4 * words
+            if module.get("modname") == "label" and words == 0:
+                continue  # a label is only worth listing if it is about the assignment
+            if score <= 0:
+                continue
+            items.append((score, order, {
+                "title": name or section_name,
+                "type": module.get("modname", "unknown"),
+                "course_name": assignment["coursename"],
+                "relevance_score": round(score, 2),
+                "url": module.get("url"),
+                "description": short_description(module.get("description")),
+                "section": section_name,
+            }))
+
+    items.sort(key=lambda item: (-item[0], item[1]))
+    return [item for _, _, item in items[:limit]]
+
+
+def _mentions(lowered: str, words: list[str]) -> bool:
+    """Whether lower-cased text has one of the words; English words must start at a word boundary."""
+    return any(re.search(r"\b" + re.escape(w), lowered) if w.isascii() else w in lowered for w in words)
+
+
+def _requirement_pieces(text: str) -> list[str]:
+    """Split a description into requirement-sized pieces: lines, sentences, numbered items, "標籤：" items."""
+    pieces: list[str] = []
+    for line in text.splitlines():
+        # A numbered item or a "label：" in the middle of a line starts a new piece.
+        line = re.sub(rf"\s+(?={_INLINE_ENUMERATOR})", "\n", line)
+        line = re.sub(r"[ \t　]+(?=[^\s：:，。、；]{2,8}：)", "\n", line)
+        for part in line.split("\n"):
+            for sentence in re.split(r"(?<=[。！？；])\s*|(?<=[.!?;])\s+(?=[A-Z" + _CJK + "])", part):
+                sentence = re.sub(rf"^\s*(?:[-•*·▪●○]\s*|{_ENUMERATOR}\s*)", "", sentence).strip()
+                # A short piece with no digits or punctuation is a heading ("繳交資訊"), not a requirement.
+                if (len(sentence) < 4 or re.fullmatch(r".{0,10}[：:]", sentence)
+                        or (len(sentence) <= 8 and not re.search(r"[\d：:，。,.%]", sentence))):
+                    continue
+                pieces.append(sentence)
+    return pieces
+
+
+def _requirements_for(assignment: Assignment) -> AssignmentRequirements:
+    intro = assignment.get("intro") or None
+    all_requirements = _extract_requirements_from_intro(intro)
+
+    lists: dict[str, list[str]] = {"deliverable": [], "constraint": [], "evaluation": [], "deadline": []}
+    for req in all_requirements:
+        lists.get(req["category"], []).append(req["requirement"])
+    # A format rule ("僅接受 PDF 檔") is something the submission must meet.
+    lists["constraint"].extend(r["requirement"] for r in all_requirements
+                               if r["category"] == "format" and r["priority"] == "must")
+
+    if assignment["duedate"] > 0:
+        lists["deadline"].append(f"Official due date: {iso(assignment['duedate'])}")
+    if not lists["deliverable"]:
+        lists["deliverable"].append(assignment["name"] if not assignment["grade_only"] else
+                                    f"{assignment['name']} is graded on Moodle; there is nothing to upload")
+
+    counts = [f"{label}: {len(lists[key])}" for key, label in
+              (("deliverable", "Deliverables"), ("constraint", "Constraints"),
+               ("evaluation", "Evaluation criteria"), ("deadline", "Deadlines")) if lists[key]]
+    summary = f"Assignment '{assignment['name']}' in {assignment['coursename']}"
+    if counts:
+        summary += " — " + ", ".join(counts)
+    if not intro:
+        summary += " (no description on Moodle; the requirements may be in the course materials or announcements)"
+
+    return {
+        "assignment_id": assignment["id"],
+        "assignment_name": assignment["name"],
+        "course_name": assignment["coursename"],
+        "intro": intro,
+        "requirements": all_requirements,
+        "deliverables": lists["deliverable"],
+        "constraints": lists["constraint"],
+        "evaluation_criteria": lists["evaluation"],
+        "deadlines": lists["deadline"],
+        "summary": summary,
+    }
+
+
+def _safe_materials(assignment: Assignment) -> list[MaterialItem]:
+    try:
+        return _materials_for(assignment)
+    except Exception as e:
+        logger.warning(f"Could not fetch course content for course {assignment['courseid']}: {e}")
+        return []
+
+
+def _decompose(assignment: Assignment, requirements: AssignmentRequirements,
+               materials: list[MaterialItem]) -> TaskDecomposition:
+    subtasks: list[SubTask] = []
+
+    def add(title, description, effort, category, dependencies):
+        subtasks.append({"id": str(len(subtasks) + 1), "title": title, "description": description,
+                         "estimated_effort": effort, "dependencies": dependencies, "category": category})
+        return subtasks[-1]["id"]
+
+    understand = add(
+        "Understand the assignment",
+        f"Read the description of '{assignment['name']}' and list what must be handed in, in which format, by when.",
+        "low", "research", [])
+
+    after_research = [understand]
+    if materials:
+        names = ", ".join(m["title"] for m in materials[:5])
+        sections = ", ".join(dict.fromkeys(m["section"] for m in materials[:5] if m["section"]))
+        review = add(
+            "Review course materials",
+            f"Go through the materials closest to this assignment: {names}"
+            + (f" (sections: {sections})" if sections else "") + ".",
+            "medium", "research", [understand])
+        after_research = [review]
+
+    plan = add("Create a work plan", "Outline the approach and split the time until the deadline.",
+               "low", "review", [understand])
+
+    previous = [plan, *[d for d in after_research if d != understand]]
+    for deliverable in requirements["deliverables"][:5]:
+        short = deliverable if len(deliverable) <= 60 else deliverable[:60] + "..."
+        previous = [add(f"Complete: {short}",
+                        f"Work on: {deliverable}. Keep to the format and rules in the description.",
+                        "high", "writing", previous)]
+
+    checks = requirements["constraints"][:3]
+    review_all = add("Review and refine",
+                     "Check the work against the requirements"
+                     + (": " + "; ".join(checks) if checks else "") + ".",
+                     "medium", "review", previous)
+    add("Submit the assignment",
+        f"Upload the final version to Moodle before the deadline (assignment {assignment['id']}).",
+        "low", "submission", [review_all])
+
+    # Critical path: from the first step, always follow the heaviest step that depends on the current one.
+    effort_order = {"high": 0, "medium": 1, "low": 2}
+    critical_path = [understand]
+    while True:
+        following = [s for s in subtasks if critical_path[-1] in s["dependencies"]]
+        if not following:
+            break
+        critical_path.append(min(following, key=lambda s: (effort_order.get(s["estimated_effort"], 1),
+                                                         -len(s["dependencies"])))["id"])
+
+    efforts = [s["estimated_effort"] for s in subtasks]
+    if efforts.count("high") >= 3:
+        total = "high"
+    elif efforts.count("high") >= 1 or efforts.count("medium") >= 2:
+        total = "medium"
+    else:
+        total = "low"
+
+    return {
+        "assignment_id": assignment["id"],
+        "assignment_name": assignment["name"],
+        "course_name": assignment["coursename"],
+        "total_subtasks": len(subtasks),
+        "subtasks": subtasks,
+        "critical_path": critical_path,
+        "estimated_total_effort": total,
+    }
+
+
+def _time_left(seconds: int) -> str:
+    if seconds < 0:
+        return f"overdue by {(-seconds) // DAY} day(s) and {(-seconds) % DAY // 3600} hour(s)"
+    return f"{seconds // DAY} day(s) and {seconds % DAY // 3600} hour(s) left"
+
+
+# ---------------------------------------------------------------------------
+# Helpers: ask_moodle
+# ---------------------------------------------------------------------------
+
+
+_QUESTION_KEYWORDS: dict[str, list[str]] = {
+    "deadlines": ["deadline", "due", "overdue", "late", "submit",
+                  "截止", "期限", "到期", "繳交", "交作業", "什麼時候交", "遲交", "逾期", "дедлайн"],
+    "grades": ["grade", "score", "mark", "result", "gpa", "成績", "分數", "幾分", "總分", "排名", "оцінк", "бал"],
+    "courses": ["course", "class", "enrol", "progress", "課程", "哪些課", "修了", "進度", "курс", "предмет"],
+    "assignments": ["assignment", "homework", "task", "project", "作業", "報告", "實驗", "專題", "待辦",
+                    "要做", "завдання", "робот", "практ"],
+    "announcements": ["announcement", "news", "notice", "forum", "公告", "通知", "消息", "討論區", "оголошення"],
+    "schedule": ["schedule", "calendar", "event", "upcoming", "timetable", "today", "tomorrow", "this week",
+                 "next week", "行事曆", "行程", "活動", "今天", "明天", "本週", "這週", "這周", "下週", "下周",
+                 "розклад"],
+    "exams": ["exam", "quiz", "midterm", "final", "test", "考試", "考", "期中", "期末", "小考", "測驗"],
+    "search": ["search", "find", "look for", "material", "slides", "resource", "找", "搜尋", "講義", "投影片",
+               "教材", "檔案", "資料", "знайти", "пошук"],
+}
+
+_QUESTION_FILLER = r"請問|幫我|可以|一下|我的|我們|什麼|甚麼|哪些|哪裡|嗎|呢|的|了|有|是|在|？|\?|。|，|,|！|!"
+
+
+def _course_names(fullname: str) -> list[str]:
+    """Ways a student might name a course: "115.1【資工系】CS161A001 微積分(上) Calculus (I)" -> 微積分, calculus."""
+    name = re.sub(r"【[^】]*】|\[[^\]]*\]|\b[A-Z]{2,}\d[\dA-Z]{3,}\b|^\s*[\d.]+", " ", fullname)
+    names = [run for run in re.findall(f"[{_CJK}]{{2,}}", name)]
+    english = re.sub(r"\([^)]*\)|（[^）]*）", " ", re.sub(f"[{_CJK}]+", " ", name))
+    english = " ".join(re.findall(r"[A-Za-z][A-Za-z&]+", english)).lower()
+    if len(english) >= 4:
+        names.append(english)
+    return names
+
+
+def _question_window(question: str) -> tuple[int, int] | None:
+    """The time span a question asks about (今天/明天/本週/下週), as unix timestamps."""
+    q = question.lower()
+    if "今天" in q or "today" in q:
+        start, end = day_bounds()
+    elif "明天" in q or "tomorrow" in q:
+        start, end = day_bounds(1)
+    elif any(w in q for w in ("下週", "下周", "next week")):
+        monday, _ = week_bounds()
+        start, end = monday + timedelta(days=7), monday + timedelta(days=14)
+    elif any(w in q for w in ("本週", "這週", "這周", "this week")):
+        start, end = week_bounds()
+    else:
+        return None
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def _exams(courses: list[Course]) -> list[dict]:
+    """Quizzes and exams in the given courses, with their descriptions and times."""
+    if not courses:
+        return []
+    names = {c["id"]: c["fullname"] for c in courses}
+    data = get_moodle_api_data(APIFunction.mod_quiz_get_quizzes_by_courses,
+                               params=format_moodle_array_params("courseids", list(names)))
+    exams = []
+    for quiz in data.get("quizzes") or []:
+        exams.append({
+            "name": _text(quiz.get("name"), plain=True) or "",
+            "course": names.get(quiz.get("course"), ""),
+            "description": short_description(quiz.get("intro")),
+            "opens": iso(quiz.get("timeopen")),
+            "closes": iso(quiz.get("timeclose")),
+            "time_limit_minutes": (quiz.get("timelimit") or 0) // 60 or None,
+            "courseid": quiz.get("course"),
+            "moduleid": quiz.get("coursemodule"),
+        })
+    return exams

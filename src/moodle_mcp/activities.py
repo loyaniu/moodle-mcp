@@ -126,7 +126,7 @@ class _Text(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag in {"script", "style"}:
+        if tag in {"script", "style", "noscript", "template"}:
             self.skip += 1
         elif tag in self.PARAGRAPHS:
             self.parts.append("\n\n")
@@ -142,7 +142,7 @@ class _Text(HTMLParser):
             self.parts.append(f"[image: {attrs['alt']}]")
 
     def handle_endtag(self, tag):
-        if tag in {"script", "style"}:
+        if tag in {"script", "style", "noscript", "template"}:
             self.skip = max(0, self.skip - 1)
         elif tag == "a" and self.links:
             href, start = self.links.pop()

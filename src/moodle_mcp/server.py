@@ -23,7 +23,8 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
                      filepath: str | None = None, pages: str | None = None,
                      offset: int = 0, max_chars: int = files.DEFAULT_MAX_CHARS,
                      as_images: bool = False) -> list[str | Image]:
-    """Read a course file's contents: text from PDF, .docx, .pptx, plain text and source code; images as images.
+    """Read a course file: text from PDF, .docx (equations included), .pptx, .xlsx, web pages, subtitles,
+    plain text and source code; images as images.
 
     Use list_course_files to find moduleid and filename; pass filepath when a folder has
     duplicate names. For PDFs and slides, pages selects pages or slides ("3", "2-5", "1,4,7-",
@@ -39,7 +40,7 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
 
 @mcp.tool()
 def get_upcoming_events() -> list[api.UpcomingEvent]:
-    """Get upcoming events from moodle"""
+    """Upcoming calendar events (deadlines, exams, meetings): times in local time, descriptions as text"""
     return api.get_upcoming_events()
 
 
@@ -73,7 +74,8 @@ def get_activity_details(courseid: int, moduleid: int) -> activities.ActivityDet
 
 @mcp.tool()
 def get_assignments(courseids: list[int] | None = None) -> list[api.Assignment]:
-    """Get assignments for courses. Optionally filter by course IDs. Returns all enrolled courses' assignments if no course IDs are provided."""
+    """Get assignments for courses (all enrolled courses if no course IDs are given). intro is plain text;
+    grade_only marks grade items with nothing to hand in."""
     return api.get_assignments(courseids)
 
 
@@ -109,7 +111,8 @@ def semester_dashboard() -> api.SemesterDashboard:
 
 @mcp.tool()
 def get_actionable_tasks() -> list[api.ActionableTask]:
-    """Returns prioritized list of tasks needing action, sorted by urgency (overdue first)"""
+    """Assignments needing action, most urgent first: overdue, due within 3 days, upcoming, graded in the
+    last 14 days, no due date. Grade-only items are left out."""
     return api.get_actionable_tasks()
 
 
@@ -121,7 +124,8 @@ def get_overdue_assignments() -> list[api.OverdueAssignment]:
 
 @mcp.tool()
 def get_recent_activity(since: int | None = None) -> list[api.RecentActivity]:
-    """Returns recent activity/updates across courses. Optionally specify 'since' as Unix timestamp (defaults to 7 days ago)"""
+    """What changed in each course (files, grades, settings, posts), newest first, naming the activity.
+    Optionally specify 'since' as Unix timestamp (defaults to 7 days ago)"""
     return api.get_recent_activity(since)
 
 
@@ -139,31 +143,36 @@ def get_course_health(courseid: int) -> api.CourseHealth:
 
 @mcp.tool()
 def get_course_progress(courseid: int | None = None) -> list[api.CourseProgress]:
-    """Progress/completion for courses. Optionally specify a course ID, or get all courses"""
+    """Progress for one course or all: Moodle's activity completion where the course tracks it, otherwise the
+    share of assignments submitted ("basis" says which)"""
     return api.get_course_progress(courseid)
 
 
 @mcp.tool()
 def get_study_load() -> api.StudyLoad:
-    """Study load analysis showing assignment distribution by week, identifying heavy weeks"""
+    """Assignments still to come, from this week on, counted per week (Monday to Sunday), with the heaviest week"""
     return api.get_study_load()
 
 
 @mcp.tool()
 def daily_briefing() -> api.DailyBriefing:
-    """Aggregated daily summary: overdue count, today's deadlines, recent grades, upcoming events, actionable tasks"""
+    """Today in one call: overdue count, deadlines due today, assignments graded in the last 7 days, upcoming
+    events and a count of actionable tasks"""
     return api.daily_briefing()
 
 
 @mcp.tool()
 def weekly_review() -> api.WeeklyReview:
-    """Aggregated weekly summary: submitted/graded counts, upcoming deadlines, overdue count, progress"""
+    """This week (Monday to Sunday, local time): assignments handed in and graded this week, deadlines until the
+    end of next week, overdue count, progress per course"""
     return api.weekly_review()
 
 
 @mcp.tool()
 def ask_moodle(question: str) -> api.MoodleAnswer:
-    """Ask a natural language question about your Moodle data. Routes to the right data sources based on your question"""
+    """Ask a question in English or Chinese about deadlines, grades, courses, assignments, announcements,
+    the calendar, exams or course materials. A course named in the question and words like today, tomorrow,
+    this week or next week (今天, 明天, 這週, 下週) narrow the results."""
     return api.ask_moodle(question)
 
 
@@ -181,7 +190,8 @@ def extract_assignment_requirements(assignid: int) -> api.AssignmentRequirements
 
 @mcp.tool()
 def find_relevant_materials(assignid: int) -> api.RelevantMaterials:
-    """Find course content and search results relevant to a specific assignment, ranked by relevance"""
+    """Course materials for an assignment: the slides and handouts of the week it was set and the weeks
+    before it come first, then those sharing its words; plus matches for its name in other courses"""
     return api.find_relevant_materials(assignid)
 
 
