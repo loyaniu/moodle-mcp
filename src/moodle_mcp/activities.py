@@ -121,6 +121,8 @@ class _Text(HTMLParser):
         self.parts: list[str] = []
         self.skip = 0
         self.links: list[tuple[str | None, int]] = []
+        self.cells: list[int] = []  # where each open table cell starts in parts
+        self.rows: list[int] = []  # cells seen so far in each open table row
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -130,8 +132,10 @@ class _Text(HTMLParser):
             self.parts.append("\n\n")
         elif tag in self.LINES:
             self.parts.append("\n- " if tag == "li" else "\n")
+            if tag == "tr":
+                self.rows.append(0)
         elif tag in {"td", "th"}:
-            self.parts.append(" | ")
+            self.cells.append(len(self.parts))
         elif tag == "a":
             self.links.append((attrs.get("href"), len(self.parts)))
         elif tag == "img" and attrs.get("alt"):
@@ -147,6 +151,18 @@ class _Text(HTMLParser):
                 self.parts.append(f" ({href})")
         elif tag in self.PARAGRAPHS:
             self.parts.append("\n\n")
+        elif tag in {"td", "th"} and self.cells:
+            # A cell becomes one piece of its row's line: "Exam time | 2026/12/21 ...".
+            start = self.cells.pop()
+            lines = [" ".join(line.split()) for line in "".join(self.parts[start:]).split("\n")]
+            text = " / ".join(line for line in lines if line)
+            first = not self.rows or self.rows[-1] == 0
+            del self.parts[start:]
+            self.parts.append(text if first else " | " + text)
+            if self.rows:
+                self.rows[-1] += 1
+        elif tag == "tr" and self.rows:
+            self.rows.pop()
 
     def handle_data(self, data):
         if not self.skip:

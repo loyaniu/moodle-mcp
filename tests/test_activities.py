@@ -71,8 +71,22 @@ def fake_api(overrides=None):
 def test_html_to_text_keeps_structure():
     html = ('<p>第一段&nbsp;文字</p><ul><li>項目一</li><li>項目二</li></ul><script>alert(1)</script>'
             '<table><tr><td>題號</td><td>配分</td></tr></table><p><a href="https://x.edu/a">連結</a> &amp; 結尾</p>')
-    assert activities.html_to_text(html) == ("第一段 文字\n\n- 項目一\n- 項目二\n\n| 題號 | 配分\n\n"
+    assert activities.html_to_text(html) == ("第一段 文字\n\n- 項目一\n- 項目二\n\n題號 | 配分\n\n"
                                              "連結 (https://x.edu/a) & 結尾")
+
+
+def test_html_tables_with_paragraphs_in_cells_become_one_line_per_row():
+    # The structure of the Calculus "Final Exam." description on moodle2.
+    html = ('<table><tbody>'
+            '<tr><td><p><strong>Exam time</strong></p></td><td><p>2026/12/21 1:20 – 3:10 PM (110 minutes)</p></td></tr>'
+            '<tr><td><p>Points</p></td><td><p>110 points</p></td></tr>'
+            '<tr><td><p>Questions format</p></td><td><p>10% Multiple-choice questions</p>'
+            '<p>20% Proofs</p><p>80% Calculation problems</p></td></tr>'
+            '</tbody></table>')
+    assert activities.html_to_text(html) == (
+        "Exam time | 2026/12/21 1:20 – 3:10 PM (110 minutes)\n"
+        "Points | 110 points\n"
+        "Questions format | 10% Multiple-choice questions / 20% Proofs / 80% Calculation problems")
     assert activities.html_to_text("") is None and activities.html_to_text("<p> </p>") is None
 
 
