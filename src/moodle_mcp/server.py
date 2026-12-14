@@ -1,6 +1,7 @@
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import ToolAnnotations
 
+from . import activities
 from . import api
 from . import files
 from .logger import logger
@@ -46,8 +47,24 @@ def get_my_courses() -> list[api.Course]:
 
 @mcp.tool()
 def get_course_content(courseid: int) -> list[api.CourseSection]:
-    """Get sections and modules for a specific course by its ID"""
+    """Get a course's sections (with summaries) and activities (with dates, restrictions and files).
+
+    An activity's description is only here when the teacher shows it on the course page, and
+    is cut short; get_activity_details always has the full description.
+    """
     return api.get_course_content(courseid)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+def get_activity_details(courseid: int, moduleid: int) -> activities.ActivityDetails:
+    """Full description, dates, restrictions and attachment names of one activity (quiz,
+    assignment, forum, page, lesson, choice, ...); pages also return their content.
+
+    For quizzes it adds the time limit, attempts allowed, grading method, access rules,
+    whether you can attempt it now (and why not), your attempts and your best grade.
+    moduleid is the activity's id from get_course_content. Times are unix timestamps.
+    """
+    return activities.get_activity_details(courseid, moduleid)
 
 
 @mcp.tool()
