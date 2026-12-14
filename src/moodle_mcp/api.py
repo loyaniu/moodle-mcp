@@ -1,3 +1,4 @@
+import html
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -109,8 +110,11 @@ class CourseGrade(TypedDict):
 
 class GradeItem(TypedDict):
     itemname: str
+    itemtype: str | None
     grade: str | None
+    range: str | None
     percentage: str | None
+    weight: str | None
     feedback: str | None
 
 
@@ -655,39 +659,100 @@ def _get_course_grades_overview() -> list[CourseGrade]:
     return result
 
 
+GRADE_TIMEOUT = 60
+
+
+def _text(value, plain: bool = False) -> str | None:
+    """Moodle grade values are strings, numbers, HTML or null; give readable text or None.
+
+    plain drops markup and link targets (for names); otherwise HTML becomes text with links.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, float):
+        value = f"{value:.2f}"
+    value = str(value)
+    if plain:
+        text = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", value)).split())
+    elif "<" in value or "&" in value:
+        text = html_to_text(value) or ""
+    else:
+        text = value.strip()
+    return text or None
+
+
 def _get_course_grades_detail(courseid: int) -> list[GradeItem]:
     user_id = _get_user_id()
-    data = get_moodle_api_data(
-        APIFunction.gradereport_user_get_grade_items,
-        params={"courseid": str(courseid), "userid": str(user_id)},
-    )
+    params = {"courseid": str(courseid), "userid": str(user_id)}
+    try:
+        data = get_moodle_api_data(APIFunction.gradereport_user_get_grade_items, params=params,
+                                   timeout=GRADE_TIMEOUT)
+        to_json_file(data, f"grades_detail_{courseid}.json")
+        result = _grade_items(data)
+    except MoodleAPIError as e:
+        if e.error_code not in {"network_error", "http_error", "invalid_response"}:
+            raise
+        # Some gradebooks make this call fail; the Moodle app's other grade report still works.
+        logger.warning(f"gradereport_user_get_grade_items failed for course {courseid} "
+                       f"({e.error_code}); trying gradereport_user_get_grades_table")
+        data = get_moodle_api_data(APIFunction.gradereport_user_get_grades_table, params=params,
+                                   timeout=GRADE_TIMEOUT)
+        to_json_file(data, f"grades_table_{courseid}.json")
+        result = _grade_table_items(data)
 
-    to_json_file(data, f"grades_detail_{courseid}.json")
+    logger.info(f"Extracted {len(result)} grade items for course {courseid}")
+    return result
 
+
+def _grade_items(data: dict) -> list[GradeItem]:
     user_grades = data.get("usergrades", [])
     if not user_grades:
         return []
-
-    grade_items_raw = user_grades[0].get("gradeitems", [])
-
     result: list[GradeItem] = []
-    for item in grade_items_raw:
-        # itemname can be a string or an object with a 'value' key
-        itemname = item.get("itemname", "")
-        if isinstance(itemname, dict):
-            itemname = itemname.get("value", "")
+    for item in user_grades[0].get("gradeitems", []):
+        itemname = item.get("itemname")
+        if isinstance(itemname, dict):  # some versions wrap it
+            itemname = itemname.get("value")
+        itemtype = item.get("itemtype")
+        if not itemname:
+            itemname = {"course": "Course total", "category": "Category total"}.get(itemtype, "(unnamed)")
+        result.append({
+            "itemname": _text(itemname, plain=True) or "(unnamed)",
+            "itemtype": itemtype,
+            "grade": _text(item.get("gradeformatted")) or _text(item.get("graderaw")),
+            "range": _text(item.get("rangeformatted")),
+            "percentage": _text(item.get("percentageformatted")),
+            "weight": _text(item.get("weightformatted")),
+            "feedback": _text(item.get("feedback")),
+        })
+    return result
 
-        result.append(
-            {
-                "itemname": itemname,
-                "grade": item.get("gradeformatted", None) or item.get("grade", None),
-                "percentage": item.get("percentageformatted", None)
-                or item.get("percentage", None),
-                "feedback": item.get("feedback", None),
-            }
-        )
 
-    logger.info(f"Extracted {len(result)} grade items for course {courseid}")
+def _grade_table_items(data: dict) -> list[GradeItem]:
+    """Rows of gradereport_user_get_grades_table: every cell is {"content": html, ...}."""
+    tables = data.get("tables", [])
+    if not tables:
+        return []
+    result: list[GradeItem] = []
+    for row in tables[0].get("tabledata", []):
+        if not isinstance(row, dict) or "grade" not in row:
+            continue  # category headings and spacer rows
+        def cell(key, plain=False):
+            value = row.get(key)
+            return _text(value.get("content"), plain) if isinstance(value, dict) else None
+
+        name_cell = row.get("itemname") or {}
+        name_html = name_cell.get("content", "") if isinstance(name_cell, dict) else ""
+        itemtype = "mod" if "/mod/" in name_html else None  # the table does not say more
+        result.append({
+            "itemname": cell("itemname", plain=True) or "(unnamed)",
+            "itemtype": itemtype,
+            "grade": cell("grade"),
+            "range": cell("range"),
+            "percentage": cell("percentage"),
+            "weight": cell("weight"),
+            "feedback": cell("feedback"),
+        })
     return result
 
 
