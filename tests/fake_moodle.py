@@ -15,10 +15,12 @@ WORD_HTML = ('<p class="MsoNormal" style="margin-top: 3.0pt;"><span lang="EN-US"
              'Due date: Dec. 4</span><span style="font-family: 標楷體;">　繳交期限：</span></p>\r\n'
              '<p class="MsoNormal"><span lang="EN-US">Total: 4 pts</span><span>　總分：4 分</span></p>')
 REPORT_HTML = ("<p>各位同學好，本學期期末報告以「電腦資訊相關前沿發展的研究」為主題。</p>"
-               "<p>一、 繳交資訊 繳交期限： 2026 年 12 月 27 日 23:59 前。 檔案格式： 僅接受 PDF 檔。</p>"
+               "<p>一、 繳交資訊 繳交期限： 2026 年 12 月 27 日 23:59 前（逾期一律以 0 分計算）。 "
+               "檔案格式： 僅接受 PDF 檔（上傳 Word 檔斟酌扣分）。</p>"
                "<p>二、 版面與格式規範（佔分 15%） 頁數限制： 正文 10 頁。 字體與大小： 內文一律 12 pt。</p>"
                "<p>三、 報告內容架構（佔分 85%） 請務必依照以下五個章節順序撰寫。</p>"
-               "<p>四、 學術倫理 嚴禁抄襲：相似度過高者以 0 分計算。</p>")
+               "<p>第一部分、前沿技術背景與核心描述（25%） 問題痛點： 該技術旨在解決什麼問題？</p>"
+               "<p>四、 學術倫理 嚴禁抄襲：相似度過高者以 0 分計算。 生成式 AI 使用原則： 嚴禁由 AI 直接生成整段內文。</p>")
 EXAM_HTML = ('<table><tbody><tr><td><p><strong>Exam time</strong></p></td><td><p>2026/12/21 1:20 – 3:10 PM'
              '</p></td></tr><tr><td><p>Points</p></td><td><p>110 points</p></td></tr></tbody></table>')
 
@@ -57,6 +59,7 @@ CONTENTS = {
         {"id": 7, "name": "11月 30日 - 12月 6日", "section": 13, "summary": "", "modules": [
             module(380001, "Slides for 20261130", "resource", 7004, contents=pdf("20261130.pdf", NOW - 13 * DAY)),
             module(376616, "HW4", "assign", 58252),
+            module(380002, "Quiz &amp; Solution", "resource", 7005, contents=pdf("quiz.pdf", NOW - 12 * DAY)),
             module(377001, "Lab11", "assign", 58306)]},
         {"id": 3, "name": "12月 7日 - 12月 13日", "section": 14, "summary": "<p>第六章 積分應用</p>", "modules": [
             module(380217, "Slides for 20261207", "resource", 7002,
@@ -72,6 +75,8 @@ CONTENTS = {
         {"id": 5, "name": "一般", "section": 0, "summary": "", "modules": [
             module(345791, "公告", "forum", 9002),
             module(362945, "syllabusMath202609", "resource", 7101, contents=pdf("syllabus.pdf", NOW - 99 * DAY))]},
+        {"id": 8, "name": "11月 23日 - 11月 29日", "section": 12, "summary": "", "modules": [
+            module(377284, "7ppt", "resource", 7102, contents=pdf("Chapter7_m.pdf", NOW - 20 * DAY))]},
         {"id": 6, "name": "09月 28日 - 10月 4日", "section": 4, "summary": "", "modules": [
             module(366020, "小考1個人成績", "assign", 56261)]},
     ],
@@ -89,7 +94,10 @@ ASSIGNMENTS = {
         {"id": 58753, "cmid": 378728, "name": "期末報告", "duedate": NOW + 13 * DAY, "cutoffdate": 0,
          "intro": REPORT_HTML, "nosubmissions": 0},
         {"id": 58306, "cmid": 377001, "name": "Lab11", "duedate": NOW - 12 * DAY, "cutoffdate": 0,
-         "intro": "", "nosubmissions": 0},
+         "intro": "", "nosubmissions": 0, "introattachments": [
+             {"filename": "Lab11.pdf", "filepath": "/", "filesize": 1000, "mimetype": "application/pdf",
+              "timemodified": NOW - 20 * DAY,
+              "fileurl": "https://m/webservice/pluginfile.php/9/mod_assign/introattachment/0/Lab11.pdf"}]},
     ],
     DISCRETE: [
         {"id": 56261, "cmid": 366020, "name": "小考1個人成績", "duedate": 0, "cutoffdate": 0,
@@ -185,7 +193,11 @@ def respond(function, params=None):
                 {"name": "configuration", "timeupdated": NOW - 6 * DAY, "itemids": []},
                 {"name": "fileupdated", "timeupdated": NOW - 6 * DAY + 60, "itemids": [1]}]},
             {"contextlevel": "module", "id": 376616, "updates": [
-                {"name": "gradeitems", "timeupdated": NOW - 2 * DAY, "itemids": [5]}]}], "warnings": []}
+                {"name": "gradeitems", "timeupdated": NOW - 2 * DAY, "itemids": [5]},
+                {"name": "grades", "itemids": [5]}]},
+            # Moodle gives no time for new posts.
+            {"contextlevel": "module", "id": 345784, "updates": [{"name": "discussions", "itemids": [2]}]}],
+            "warnings": []}
     if name == "core_completion_get_course_completion_status":
         from moodle_mcp.moodle import MoodleAPIError
         raise MoodleAPIError("nocriteriaset", "No completion criteria set for this course", name)

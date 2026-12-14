@@ -65,6 +65,9 @@ def moodle(monkeypatch):
         for item in section["modules"]:
             for content in item.get("contents") or []:
                 content["filesize"] = len(body)
+    for assign in fake.ASSIGNMENTS[fake.CALC]:
+        for attachment in assign.get("introattachments") or []:
+            attachment["filesize"] = len(body)
 
 
 def run(name, arguments=None):
@@ -101,7 +104,9 @@ def test_recent_activity_names_the_activity_and_when_it_changed():
     assert [a["description"] for a in data] == [
         "HW4 (assign): grades changed",
         "Slides for 20261207 (resource): file updated, settings changed",
+        "公告 (forum): new or changed discussions (time not given by Moodle)",
     ]
+    assert data[-1]["timestamp"] == 0 and data[-1]["timestamp_formatted"] is None
     assert data[0]["timestamp"] == fake.NOW - 2 * fake.DAY
     assert data[0]["url"] == "https://m/mod/assign/view.php?id=376616"
 
@@ -223,3 +228,49 @@ def test_one_off_limits_assignment_does_not_break_the_rest(monkeypatch):
     monkeypatch.setattr(api, "get_moodle_api_data", call)
     data, _ = run("get_actionable_tasks")
     assert {t["name"] for t in data} == {"HW4", "HW5", "期末報告"}
+
+
+def test_names_are_unescaped():
+    sections, _ = run("get_course_content")
+    names = [m["name"] for section in sections for m in section["modules"]]
+    assert "Quiz & Solution" in names
+    files_listed, _ = run("list_course_files")
+    assert "Quiz & Solution" in [f["module"] for f in files_listed]
+
+
+def test_requirement_labels_decide_the_category():
+    data, _ = run("extract_assignment_requirements")
+    by_text = {r["requirement"]: r["category"] for r in data["requirements"]}
+    deadline = next(t for t in by_text if t.startswith("繳交期限"))
+    assert by_text[deadline] == "deadline" and deadline in data["deadlines"]
+    assert by_text[next(t for t in by_text if t.startswith("檔案格式"))] == "format"
+    assert by_text[next(t for t in by_text if t.startswith("第一部分"))] == "evaluation"
+    assert any(t.startswith("生成式 AI 使用原則：") for t in by_text)
+
+
+def test_assignment_attachments_are_files_and_materials():
+    listed, _ = run("list_course_files")
+    attachment = next(f for f in listed if f["filename"] == "Lab11.pdf")
+    assert attachment["moduleid"] == 377001 and attachment["module"] == "Lab11"
+    assert attachment["section"] == "11月 30日 - 12月 6日" and attachment["readable"]
+    _, text = run("read_course_file", {"courseid": fake.CALC, "moduleid": 377001, "filename": "Lab11.pdf"})
+    assert "Slides for 2026-12-07" in text  # the fake serves the same PDF for every file
+    assignments, _ = run("get_assignments")
+    lab = next(a for a in assignments if a["name"] == "Lab11")
+    assert lab["cmid"] == 377001 and lab["attachments"] == ["Lab11.pdf"]
+    materials, _ = run("find_relevant_materials", {"assignid": 58306})
+    first = materials["course_content_items"][0]
+    assert first["type"] == "attachment" and first["title"] == "Lab11.pdf"
+    assert "moduleid=377001" in first["description"]
+
+
+def test_far_away_weeks_are_not_near():
+    data, _ = run("find_relevant_materials", {"assignid": 58306})
+    titles = [m["title"] for m in data["course_content_items"]]
+    assert "syllabusMath202609" not in titles  # other course
+    assert all(m["section"] != "一般" for m in data["course_content_items"])
+
+
+def test_chapter_in_a_file_name_is_found():
+    data, _ = run("ask_moodle", {"question": "幫我找離散數學第七章的講義"})
+    assert [i["data"]["title"] for i in data["relevant_items"]] == ["7ppt"]

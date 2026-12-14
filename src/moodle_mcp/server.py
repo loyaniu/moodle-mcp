@@ -11,7 +11,8 @@ mcp = MCPServer("moodle-mcp", dependencies=["glom", "requests"])
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 def list_course_files(courseid: int) -> list[files.CourseFile]:
-    """List a course's files with module IDs, names, paths, types, sizes and dates, without tokens.
+    """List a course's files with module IDs, names, paths, types, sizes and dates, without tokens:
+    those of its resources and folders, and those attached to assignments (moduleid is the assignment's).
 
     readable is true when read_course_file can return the file's contents.
     """
@@ -75,7 +76,8 @@ def get_activity_details(courseid: int, moduleid: int) -> activities.ActivityDet
 @mcp.tool()
 def get_assignments(courseids: list[int] | None = None) -> list[api.Assignment]:
     """Get assignments for courses (all enrolled courses if no course IDs are given). intro is plain text;
-    grade_only marks grade items with nothing to hand in."""
+    grade_only marks grade items with nothing to hand in; attachments are files attached to the assignment,
+    read with read_course_file(courseid, moduleid=cmid, filename)."""
     return api.get_assignments(courseids)
 
 
