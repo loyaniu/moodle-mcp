@@ -27,6 +27,10 @@ MAX_CHARS_LIMIT = 140_000
 IMAGE_MAX_EDGE = 1568
 IMAGE_MAX_BYTES = 1024 * 1024
 IMAGE_MAX_PIXELS = 50_000_000
+# PDF pages rendered as images: Claude reads images up to 1568 px on the long edge best.
+PAGE_IMAGE_MAX_PAGES = 5
+PAGE_IMAGE_MAX_BYTES = 400 * 1024
+PAGE_IMAGES_TOTAL_BYTES = 1_500_000
 
 PDF_EXTENSIONS = {".pdf"}
 WORD_EXTENSIONS = {".docx"}
@@ -205,8 +209,8 @@ def _read_pdf(data: bytes, pages: str | None, max_chars: int):
         "Page", lambda i: reader.pages[i].extract_text() or "", indexes, max_chars)
     notes = []
     if not re.sub(r"--- Page \d+ ---|\s", "", text):
-        notes.append("No text layer on these pages; the PDF is probably scanned images, "
-                     "so its text cannot be extracted.")
+        notes.append("No text layer on these pages; the PDF is probably scanned images. "
+                     "Call again with as_images=true to see the pages.")
     return text, total, shown, next_page, notes
 
 
@@ -308,6 +312,52 @@ def _image(data: bytes) -> Image:
         photo = photo.resize((max(1, photo.width * 3 // 4), max(1, photo.height * 3 // 4)))
 
 
+def _encode_page(picture) -> tuple[bytes, str]:
+    """JPEG small enough for a tool result: lower the quality, then the size, until it fits."""
+    picture = picture.convert("RGB")
+    while True:
+        for quality in (80, 65, 50):
+            output = io.BytesIO()
+            picture.save(output, format="JPEG", quality=quality)
+            if output.tell() <= PAGE_IMAGE_MAX_BYTES or max(picture.size) <= 512:
+                return output.getvalue(), "jpeg"
+        picture = picture.resize((max(1, picture.width * 4 // 5), max(1, picture.height * 4 // 5)))
+
+
+def _pdf_page_images(data: bytes, pages: str | None):
+    """Render PDF pages to images; return (images, total pages, pages shown, next page or None)."""
+    import pypdfium2 as pdfium
+
+    try:
+        document = pdfium.PdfDocument(data)
+    except pdfium.PdfiumError:
+        raise FileReadError("Cannot open the PDF (it may be password protected or damaged)") from None
+    try:
+        total = len(document)
+        indexes = _parse_pages(pages, total)
+        images, shown, used = [], [], 0
+        for position, index in enumerate(indexes):
+            if len(shown) >= PAGE_IMAGE_MAX_PAGES:
+                return images, total, shown, index + 1
+            page = document[index]
+            try:
+                width, height = page.get_size()
+                scale = min(4.0, IMAGE_MAX_EDGE / max(width, height, 1))
+                bitmap = page.render(scale=scale)
+                encoded, kind = _encode_page(bitmap.to_pil())
+                bitmap.close()
+            finally:
+                page.close()
+            if shown and used + len(encoded) > PAGE_IMAGES_TOTAL_BYTES:
+                return images, total, shown, index + 1
+            images.append((index, Image(data=encoded, format=kind)))
+            shown.append(index)
+            used += len(encoded)
+        return images, total, shown, None
+    finally:
+        document.close()
+
+
 def _header(courseid: int, metadata: dict, extra: str = "") -> str:
     size = metadata["filesize"]
     shown_size = f"{size / (1024 * 1024):.1f} MiB" if size >= 1024 * 1024 else f"{size / 1024:.0f} KiB"
@@ -319,8 +369,12 @@ def _header(courseid: int, metadata: dict, extra: str = "") -> str:
 
 def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
                      filepath: str | None = None, pages: str | None = None,
-                     offset: int = 0, max_chars: int = DEFAULT_MAX_CHARS) -> list[str | Image]:
-    """Fetch a course file into memory and return its text, or the image itself."""
+                     offset: int = 0, max_chars: int = DEFAULT_MAX_CHARS,
+                     as_images: bool = False) -> list[str | Image]:
+    """Fetch a course file into memory and return its text, or the image itself.
+
+    With as_images, PDF pages come back as images instead of text.
+    """
     matches = [(meta, url) for meta, url in _files(courseid)
                if meta["moduleid"] == moduleid
                and (filename is None or meta["filename"] == filename)
@@ -332,15 +386,31 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
     if kind is None:
         raise FileReadError(f"Cannot read {metadata['filename']!r}: supported types are PDF, .docx, .pptx, "
                          "images and plain text or source code (not .doc, .ppt, spreadsheets or archives)")
+    if as_images and kind not in {"pdf", "image"}:
+        raise FileReadError(f"as_images works for PDFs and image files, not {metadata['filename']!r}; "
+                            "read it as text instead")
     max_chars = max(1000, min(int(max_chars), MAX_CHARS_LIMIT))
     data = _fetch(metadata, fileurl)
 
     try:
+        if as_images and kind == "pdf":
+            return _render_page_images(courseid, metadata, data, pages)
         return _render(courseid, metadata, kind, data, pages, offset, max_chars)
     except FileReadError:
         raise
     except Exception as e:  # a malformed or unusual file the parser cannot handle
         raise FileReadError(f"Could not read {metadata['filename']!r} as {kind}: {type(e).__name__}") from None
+
+
+def _render_page_images(courseid: int, metadata: dict, data: bytes, pages: str | None) -> list[str | Image]:
+    images, total, shown, next_page = _pdf_page_images(data, pages)
+    extra = f"Showing pages {_ranges(shown)} of {total} as images."
+    if next_page:
+        extra += f" Call again with pages=\"{next_page}-\" (and as_images=true) for more."
+    result: list[str | Image] = [_header(courseid, metadata, extra)]
+    for index, image in images:
+        result.extend([f"--- Page {index + 1} ---", image])
+    return result
 
 
 def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | None,
