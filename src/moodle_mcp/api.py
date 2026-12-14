@@ -5,6 +5,7 @@ from typing_extensions import TypedDict
 
 from glom import Coalesce, glom
 
+from .activities import ActivityDate, html_to_text, module_dates, short_description
 from .logger import logger
 from .moodle import (
     APIFunction,
@@ -45,12 +46,16 @@ class CourseModule(TypedDict):
     name: str
     modname: str
     url: str | None
+    description: str | None
+    dates: list[ActivityDate]
+    restrictions: str | None
     contents: list[dict] | None
 
 
 class CourseSection(TypedDict):
     name: str
     section: int
+    summary: str | None
     visible: int
     uservisible: bool
     modules: list[CourseModule]
@@ -425,12 +430,17 @@ def get_course_content(courseid: int) -> list[CourseSection]:
         "name": "name",
         "modname": "modname",
         "url": Coalesce("url", default=None),
+        # Only present when the teacher shows it on the course page; see get_activity_details.
+        "description": (Coalesce("description", default=None), short_description),
+        "dates": module_dates,
+        "restrictions": (Coalesce("availabilityinfo", default=None), html_to_text),
         "contents": Coalesce("contents", default=None),
     }
 
     section_spec = {
         "name": "name",
         "section": "section",
+        "summary": (Coalesce("summary", default=None), html_to_text),
         "visible": Coalesce("visible", default=1),
         "uservisible": Coalesce("uservisible", default=True),
         "modules": (Coalesce("modules", default=[]), [module_spec]),
