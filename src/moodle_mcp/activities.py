@@ -12,9 +12,10 @@ import re
 
 from typing_extensions import TypedDict
 
+from .logger import logger
 from .moodle import APIFunction, MoodleAPIError, format_moodle_array_params, get_moodle_api_data
 
-LIST_DESCRIPTION_CHARS = 400
+LIST_DESCRIPTION_CHARS = 1500
 
 # modname -> (function, key of the list in the response; None when the response is the list)
 BY_COURSES = {
@@ -50,6 +51,16 @@ TIME_FIELDS = (
     "timeavailablefrom", "timeavailableto", "openingtime", "closingtime",
 )
 GRADE_METHODS = {1: "highest grade", 2: "average grade", 3: "first attempt", 4: "last attempt"}
+# Activity types that can have opening, closing or due times.
+DATED_TYPES = {"quiz", "assign", "forum", "lesson", "choice", "feedback", "workshop", "data", "scorm",
+               "chat", "h5pactivity", "bigbluebuttonbn"}
+TIME_LABELS = {
+    "allowsubmissionsfromdate": "Opens", "timeopen": "Opens", "available": "Opens",
+    "openingtime": "Opens", "timeavailablefrom": "Opens", "submissionstart": "Submissions open",
+    "duedate": "Due", "timeclose": "Closes", "deadline": "Closes", "closingtime": "Closes",
+    "timeavailableto": "Closes", "submissionend": "Submissions close", "cutoffdate": "Cut-off",
+    "assessmentstart": "Assessment opens", "assessmentend": "Assessment closes",
+}
 
 
 class ActivityDate(TypedDict):
@@ -179,14 +190,38 @@ def _find_module(courseid: int, moduleid: int) -> tuple[dict, str]:
                          "that you can see; use get_course_content to find it.", "get_activity_details")
 
 
-def _instance(modname: str, courseid: int, moduleid: int) -> dict | None:
+def _instances(modname: str, courseid: int) -> list[dict]:
     function, key = BY_COURSES[modname]
     data = get_moodle_api_data(function, params=format_moodle_array_params("courseids", [courseid]))
     if key == "courses":  # mod_assign_get_assignments: courses[].assignments[]
-        items = [a for course in data.get("courses", []) for a in course.get("assignments", [])]
-    else:
-        items = data if key is None else data.get(key, [])
-    return next((i for i in items if i.get("coursemodule", i.get("cmid")) == moduleid), None)
+        return [a for course in data.get("courses", []) for a in course.get("assignments", [])]
+    return data if key is None else data.get(key, [])
+
+
+def _cmid(item: dict) -> int | None:
+    return item.get("coursemodule", item.get("cmid"))
+
+
+def _instance(modname: str, courseid: int, moduleid: int) -> dict | None:
+    return next((i for i in _instances(modname, courseid) if _cmid(i) == moduleid), None)
+
+
+def course_instances(courseid: int, modnames: set[str]) -> dict[int, dict]:
+    """Activity records by course module id, one call per activity type; failures are skipped."""
+    found: dict[int, dict] = {}
+    for modname in sorted((modnames & BY_COURSES.keys()) - {"label"}):
+        try:
+            for item in _instances(modname, courseid):
+                if _cmid(item) is not None:
+                    found[_cmid(item)] = item
+        except MoodleAPIError as e:
+            logger.info(f"No {modname} descriptions for course {courseid}: {e}")
+    return found
+
+
+def instance_dates(instance: dict) -> list[ActivityDate]:
+    return [{"label": TIME_LABELS[k], "timestamp": instance[k]} for k in TIME_LABELS
+            if isinstance(instance.get(k), int) and instance[k] > 0]
 
 
 def _quiz_details(quiz: dict, notes: list[str]) -> QuizDetails:

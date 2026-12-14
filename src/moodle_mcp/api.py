@@ -5,7 +5,15 @@ from typing_extensions import TypedDict
 
 from glom import Coalesce, glom
 
-from .activities import ActivityDate, html_to_text, module_dates, short_description
+from .activities import (
+    DATED_TYPES,
+    ActivityDate,
+    course_instances,
+    html_to_text,
+    instance_dates,
+    module_dates,
+    short_description,
+)
 from .logger import logger
 from .moodle import (
     APIFunction,
@@ -430,7 +438,7 @@ def get_course_content(courseid: int) -> list[CourseSection]:
         "name": "name",
         "modname": "modname",
         "url": Coalesce("url", default=None),
-        # Only present when the teacher shows it on the course page; see get_activity_details.
+        # Only sent when the teacher shows it on the course page; filled in below otherwise.
         "description": (Coalesce("description", default=None), short_description),
         "dates": module_dates,
         "restrictions": (Coalesce("availabilityinfo", default=None), html_to_text),
@@ -447,6 +455,22 @@ def get_course_content(courseid: int) -> list[CourseSection]:
     }
 
     sections = glom(data, [section_spec])
+
+    # core_course_get_contents leaves out descriptions that are not shown on the course page,
+    # which is most quizzes and assignments: get them from each activity type's own function.
+    modules = [m for section in sections for m in section["modules"]]
+    missing = {m["modname"] for m in modules
+               if not m["description"] or (not m["dates"] and m["modname"] in DATED_TYPES)}
+    instances = course_instances(courseid, missing) if missing else {}
+    for module in modules:
+        instance = instances.get(module["id"])
+        if not instance:
+            continue
+        if not module["description"]:
+            module["description"] = short_description(instance.get("intro"))
+        if not module["dates"]:
+            module["dates"] = instance_dates(instance)
+
     logger.info(f"Extracted {len(sections)} sections for course {courseid}")
     return sections
 

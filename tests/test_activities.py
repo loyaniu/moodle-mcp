@@ -142,13 +142,51 @@ def test_missing_module_is_a_tool_error(monkeypatch):
         activities.get_activity_details(COURSE, 999)
 
 
-def test_course_content_lists_summaries_dates_restrictions_and_short_descriptions(monkeypatch):
-    monkeypatch.setattr(api, "get_moodle_api_data", fake_api())
+def course_content(monkeypatch, overrides=None, contents=None):
+    fake = fake_api({**({APIFunction.core_course_get_contents: contents} if contents else {}), **(overrides or {})})
+    monkeypatch.setattr(api, "get_moodle_api_data", fake)
+    monkeypatch.setattr(activities, "get_moodle_api_data", fake)
     monkeypatch.setattr(api, "to_json_file", lambda *a, **k: None)
-    sections = api.get_course_content(COURSE)
+    return api.get_course_content(COURSE), fake.calls
+
+
+def test_course_content_fills_in_descriptions_the_course_page_leaves_out(monkeypatch):
+    sections, calls = course_content(monkeypatch)
     assert sections[0]["summary"] == "課程資訊與評分方式"
-    quiz, page, assign, _ = sections[1]["modules"]
-    assert quiz["description"] is None and quiz["restrictions"] == "需先完成 第五章講義"
-    assert quiz["dates"][0] == {"label": "開放時間:", "timestamp": 1797300000}
-    assert page["description"] == "短說明"
-    assert len(assign["description"]) < 500 and assign["description"].endswith("get_activity_details has the full text)")
+    forum = sections[0]["modules"][0]
+    quiz, page, assign, other = sections[1]["modules"]
+    assert quiz["description"].startswith("範圍：1.1–1.5\n\n- 限時 30 分鐘")  # from mod_quiz_get_quizzes_by_courses
+    assert forum["description"] == "老師的公告會發在這裡"  # from mod_forum_get_forums_by_courses
+    assert page["description"] == "短說明" and other["description"] == "每週點名"
+    assert quiz["restrictions"] == "需先完成 第五章講義"
+    assert quiz["dates"][0] == {"label": "開放時間:", "timestamp": 1797300000}  # Moodle's own dates kept
+    called = {function for function, _ in calls}
+    assert APIFunction.mod_quiz_get_quizzes_by_courses in called
+    assert APIFunction.mod_page_get_pages_by_courses not in called  # had a description; pages have no dates
+    assert called <= {APIFunction.core_course_get_contents, *(f for f, _ in activities.BY_COURSES.values())}
+
+
+def test_course_content_adds_dates_moodle_did_not_send(monkeypatch):
+    contents = [{"name": "Week", "section": 1, "modules": [
+        {"id": QUIZ_CM, "name": "Final Exam.", "modname": "quiz"},
+        {"id": ASSIGN_CM, "name": "HW5", "modname": "assign"}]}]
+    sections, _ = course_content(monkeypatch, contents=contents)
+    quiz, assign = sections[0]["modules"]
+    assert quiz["dates"] == [{"label": "Opens", "timestamp": 1797300000}, {"label": "Closes", "timestamp": 1797386400}]
+    assert assign["dates"] == [{"label": "Due", "timestamp": 1797436800}]
+
+
+def test_long_descriptions_are_cut_in_the_listing(monkeypatch):
+    long = {"courses": [{"id": COURSE, "assignments": [{"cmid": ASSIGN_CM, "intro": "<p>" + "說明" * 1000 + "</p>"}]}]}
+    contents = [{"name": "Week", "section": 1, "modules": [{"id": ASSIGN_CM, "name": "HW5", "modname": "assign"}]}]
+    sections, _ = course_content(monkeypatch, {APIFunction.mod_assign_get_assignments: long}, contents)
+    description = sections[0]["modules"][0]["description"]
+    assert len(description) < activities.LIST_DESCRIPTION_CHARS + 100
+    assert description.endswith("get_activity_details has the full text)")
+
+
+def test_a_failing_activity_type_does_not_break_the_listing(monkeypatch):
+    error = MoodleAPIError("accessexception", "Access control exception", "mod_quiz_get_quizzes_by_courses")
+    sections, _ = course_content(monkeypatch, {APIFunction.mod_quiz_get_quizzes_by_courses: error})
+    quiz = sections[1]["modules"][0]
+    assert quiz["description"] is None and sections[0]["modules"][0]["description"] == "老師的公告會發在這裡"
