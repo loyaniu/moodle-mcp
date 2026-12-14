@@ -1,5 +1,6 @@
 from enum import Enum
 import json
+import re
 from pathlib import Path
 
 import requests
@@ -76,6 +77,7 @@ class APIFunction(Enum):
         "gradereport_overview_get_course_grades"
     )
     gradereport_user_get_grade_items = "gradereport_user_get_grade_items"
+    gradereport_user_get_grades_table = "gradereport_user_get_grades_table"
     core_course_get_updates_since = "core_course_get_updates_since"
     mod_forum_get_forums_by_courses = "mod_forum_get_forums_by_courses"
     mod_forum_get_forum_discussions = "mod_forum_get_forum_discussions"
@@ -165,15 +167,15 @@ def _current_token() -> str:
 
 
 def get_moodle_api_data(
-    function: APIFunction, params: dict = None, use_original_data=True
+    function: APIFunction, params: dict = None, use_original_data=True, timeout: float = 30
 ):
     token = _current_token()
     try:
-        data = _call(function, params, token)
+        data = _call(function, params, token, timeout)
     except MoodleAPIError as e:
         if e.error_code not in INVALID_TOKEN_CODES or not autologin.enabled():
             raise
-        data = _call(function, params, autologin.refresh(token))
+        data = _call(function, params, autologin.refresh(token), timeout)
 
     if use_original_data:
         return data
@@ -184,7 +186,7 @@ def get_moodle_api_data(
     return data
 
 
-def _call(function: APIFunction, params: dict | None, token: str):
+def _call(function: APIFunction, params: dict | None, token: str, timeout: float = 30):
     query = {"wsfunction": function.value, "moodlewsrestformat": "json"}
     form = {"wstoken": token}
     if params:
@@ -198,11 +200,15 @@ def _call(function: APIFunction, params: dict | None, token: str):
     try:
         # The token goes in the POST body, so it stays out of URLs and access logs.
         # Redirects are not followed: they could resend the form, token included.
-        rsp = requests.post(MOODLE_URL, params=query, data=form, timeout=30, allow_redirects=False)
+        rsp = requests.post(MOODLE_URL, params=query, data=form, timeout=(10, timeout),
+                            allow_redirects=False)
     except requests.RequestException as e:
-        # Requests exceptions can contain the URL and token.
-        logger.error(f"Network error calling {function.value}: {type(e).__name__}")
-        raise MoodleAPIError("network_error", "Network request failed.", function.value) from None
+        # Requests exceptions can contain the URL and token: report only the exception type.
+        kind = type(e).__name__
+        logger.error(f"Network error calling {function.value}: {kind}")
+        hint = f" Moodle took over {timeout:g} s to answer." if isinstance(e, requests.Timeout) else ""
+        raise MoodleAPIError("network_error", f"Network request failed ({kind}).{hint}",
+                             function.value) from None
 
     if rsp.status_code != 200:
         logger.error(f"Moodle API HTTP error: {rsp.status_code} for {function.value}")
@@ -212,7 +218,15 @@ def _call(function: APIFunction, params: dict | None, token: str):
             function.value,
         )
 
-    data = rsp.json()
+    try:
+        data = rsp.json()
+    except ValueError:
+        # A PHP error page or an empty body instead of JSON.
+        kind = rsp.headers.get("Content-Type", "unknown type").split(";")[0]
+        snippet = " ".join(re.sub(r"<[^>]+>", " ", rsp.text[:2000]).split())[:200]
+        logger.error(f"Moodle API returned non-JSON for {function.value}: {kind}, {len(rsp.content)} bytes")
+        raise MoodleAPIError("invalid_response", f"Moodle did not return JSON ({kind}, "
+                             f"{len(rsp.content)} bytes): {snippet or 'empty body'}", function.value) from None
 
     # Moodle returns errors as JSON with 'errorcode' and 'message' fields
     if isinstance(data, dict) and "errorcode" in data:
