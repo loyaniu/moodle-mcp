@@ -274,3 +274,18 @@ def test_far_away_weeks_are_not_near():
 def test_chapter_in_a_file_name_is_found():
     data, _ = run("ask_moodle", {"question": "幫我找離散數學第七章的講義"})
     assert [i["data"]["title"] for i in data["relevant_items"]] == ["7ppt"]
+
+
+def test_search_treats_a_chapter_as_one_term():
+    data, _ = run("search_course_materials", {"query": "Chapter 6"})
+    assert [r["title"] for r in data] == ["Bilingual Terminology (Chapter 6 Integrals)"]
+    data, _ = run("search_course_materials", {"query": "第七章"})
+    assert [r["title"] for r in data] == ["7ppt"]
+
+
+def test_a_report_in_parts_is_written_part_by_part():
+    data, _ = run("decompose_task")
+    titles = [s["title"] for s in data["subtasks"]]
+    assert "Write: 第一部分、前沿技術背景與核心描述（25%）" in titles
+    assert "Write: 第二部分、相關學術論文研究（25%）" in titles
+    assert not any(t.startswith("Complete:") for t in titles)

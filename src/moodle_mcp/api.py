@@ -800,8 +800,9 @@ def search_course_materials(query: str) -> list[SearchResult]:
     courses, matching section names, activity names, file names and activity
     descriptions. A result has the whole query in it, or every word of it.
     """
-    needle = query.lower().strip()
-    terms = needle.split()
+    needle = " ".join(_normalize(query).split())
+    # "Chapter 6" / "第六章" / "ch6" is one term, so "6" alone does not match every date.
+    terms = re.findall(r"chapter \d+|\S+", needle)
     results: list[SearchResult] = []
     if not needle:
         return results
@@ -822,7 +823,8 @@ def search_course_materials(query: str) -> list[SearchResult]:
                     for c in (module.get("contents") or [])
                     if isinstance(c, dict)
                 ]
-                haystack = " ".join([name, section_name, *filenames, module.get("description") or ""]).lower()
+                haystack = " ".join(_normalize(" ".join([name, section_name, *filenames,
+                                                          module.get("description") or ""])).split())
                 if needle in haystack or all(term in haystack for term in terms):
                     results.append(
                         {
@@ -1910,7 +1912,7 @@ def _normalize(text: str) -> str:
         return f" chapter {number} " if number is not None else match.group(0)
 
     lowered = re.sub(r"第\s*([零一二三四五六七八九十\d]{1,3})\s*章", chapter, text.lower())
-    return re.sub(r"\bch(?:apter|ap)?\.?\s*(\d{1,2})(?!\d)", chapter, lowered)
+    return re.sub(r"(?<![a-z])ch(?:apter|ap)?[\s_.\-]*(\d{1,2})(?!\d)", chapter, lowered)
 
 
 def _keywords(text: str | None, limit: int = 30) -> list[str]:
@@ -2015,7 +2017,8 @@ _LABEL_KEYWORDS = [
                 "引用", "參考文獻", "format", "font", "file name", "filename"]),
     ("evaluation", ["評分", "配分", "佔分", "占分", "計分", "成績", "評量", "grading", "rubric"]),
     ("constraint", ["抄襲", "倫理", "禁止", "限制", "原則", "plagiarism", "rules"]),
-    ("deliverable", ["繳交", "上傳", "平台", "需包含", "內容", "submission", "deliverable"]),
+    ("information", ["平台", "地點", "教室", "platform", "location"]),
+    ("deliverable", ["繳交", "上傳", "需包含", "內容", "submission", "deliverable"]),
 ]
 _WEIGHT = re.compile(r"[（(]\s*(?:佔分|占分|配分)?\s*\d{1,3}\s*%\s*[）)]")
 
@@ -2132,11 +2135,19 @@ def _decompose(assignment: Assignment, requirements: AssignmentRequirements,
                "low", "review", [understand])
 
     previous = [plan, *[d for d in after_research if d != understand]]
-    for deliverable in requirements["deliverables"][:5]:
-        short = deliverable if len(deliverable) <= 60 else deliverable[:60] + "..."
-        previous = [add(f"Complete: {short}",
-                        f"Work on: {deliverable}. Keep to the format and rules in the description.",
-                        "high", "writing", previous)]
+    # A report described part by part ("第一部分、...（25%）") is written part by part.
+    parts = [r["requirement"] for r in requirements["requirements"]
+             if r["category"] == "evaluation" and _WEIGHT.search(r["requirement"]) and len(r["requirement"]) <= 40]
+    if len(parts) >= 2:
+        for part in parts[:6]:
+            previous = [add(f"Write: {part}", f"Write the part '{part}' as the description asks.",
+                            "high", "writing", previous)]
+    else:
+        for deliverable in requirements["deliverables"][:5]:
+            short = deliverable if len(deliverable) <= 60 else deliverable[:60] + "..."
+            previous = [add(f"Complete: {short}",
+                            f"Work on: {deliverable}. Keep to the format and rules in the description.",
+                            "high", "writing", previous)]
 
     checks = requirements["constraints"][:3]
     review_all = add("Review and refine",
