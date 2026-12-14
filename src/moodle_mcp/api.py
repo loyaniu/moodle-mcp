@@ -20,6 +20,7 @@ from .logger import logger
 from .timeutil import DAY, day_bounds, iso, now_ts, week_bounds, week_start
 from .moodle import (
     INVALID_TOKEN_CODES,
+    MOODLE_URL,
     APIFunction,
     MoodleAPIError,
     format_moodle_array_params,
@@ -75,6 +76,8 @@ class CourseSection(TypedDict):
 
 class Assignment(TypedDict):
     id: int
+    # The course module id: what read_course_file and get_course_content call moduleid.
+    cmid: int
     name: str
     duedate: int
     cutoffdate: int
@@ -83,6 +86,8 @@ class Assignment(TypedDict):
     coursename: str
     # A grade item with nothing to hand in (a quiz score, an offline mark).
     grade_only: bool
+    # Files attached to the assignment (often the handout): read with read_course_file(courseid, cmid, filename).
+    attachments: list[str]
 
 
 class AssignmentStatus(TypedDict):
@@ -181,8 +186,9 @@ class RecentActivity(TypedDict):
     course: str
     type: str
     description: str
+    # 0 / None when Moodle does not say when (it often does not for grades, submissions and posts).
     timestamp: int
-    timestamp_formatted: str
+    timestamp_formatted: str | None
     url: str | None
 
 
@@ -306,6 +312,7 @@ class MaterialItem(TypedDict):
     url: str | None
     description: str | None
     section: str | None  # which course section it's in
+    reason: str  # why it was picked: where it sits relative to the assignment, words it shares
 
 
 class RelevantMaterials(TypedDict):
@@ -409,6 +416,11 @@ def get_upcoming_events() -> list[UpcomingEvent]:
 # ---------------------------------------------------------------------------
 
 
+def _name(value) -> str:
+    """Moodle sends names HTML-escaped ("Quiz &amp; Solution"); give them as they are meant to read."""
+    return html.unescape(value).strip() if isinstance(value, str) else (value or "")
+
+
 def get_my_courses() -> list[Course]:
     user_id = _get_user_id()
     data = get_moodle_api_data(
@@ -421,8 +433,8 @@ def get_my_courses() -> list[Course]:
     spec = [
         {
             "id": "id",
-            "fullname": "fullname",
-            "shortname": "shortname",
+            "fullname": ("fullname", _name),
+            "shortname": ("shortname", _name),
             "category": Coalesce("category", default=0),
             "progress": Coalesce("progress", default=None),
             "format": Coalesce("format", default=""),
@@ -452,7 +464,7 @@ def get_course_content(courseid: int) -> list[CourseSection]:
 
     module_spec = {
         "id": "id",
-        "name": "name",
+        "name": ("name", _name),
         "modname": "modname",
         "url": Coalesce("url", default=None),
         # Only sent when the teacher shows it on the course page; filled in below otherwise.
@@ -463,7 +475,7 @@ def get_course_content(courseid: int) -> list[CourseSection]:
     }
 
     section_spec = {
-        "name": "name",
+        "name": (Coalesce("name", default=""), _name),
         "section": "section",
         "summary": (Coalesce("summary", default=None), html_to_text),
         "visible": Coalesce("visible", default=1),
@@ -515,18 +527,20 @@ def get_assignments(courseids: list[int] | None = None) -> list[Assignment]:
     result: list[Assignment] = []
     for course in courses_data:
         course_id = course.get("id", 0)
-        course_name = course.get("fullname", "")
+        course_name = _name(course.get("fullname", ""))
         for assign in course.get("assignments", []):
             result.append(
                 {
                     "id": assign.get("id", 0),
-                    "name": assign.get("name", ""),
+                    "cmid": assign.get("cmid", 0),
+                    "name": _name(assign.get("name", "")),
                     "duedate": assign.get("duedate") or 0,
                     "cutoffdate": assign.get("cutoffdate") or 0,
                     "intro": html_to_text(assign.get("intro")),
                     "courseid": course_id,
                     "coursename": course_name,
                     "grade_only": bool(assign.get("nosubmissions")),
+                    "attachments": [f.get("filename", "") for f in assign.get("introattachments") or []],
                 }
             )
 
@@ -660,6 +674,8 @@ DUE_SOON_DAYS = 3
 UPDATE_NAMES = {
     "configuration": "settings changed",
     "fileupdated": "file updated",
+    "contentfiles": "files changed",
+    "grades": "grades changed",
     "introfiles": "description files changed",
     "gradeitems": "grades changed",
     "outcomes": "outcomes changed",
@@ -785,8 +801,9 @@ def search_course_materials(query: str) -> list[SearchResult]:
     courses, matching section names, activity names, file names and activity
     descriptions. A result has the whole query in it, or every word of it.
     """
-    needle = query.lower().strip()
-    terms = needle.split()
+    needle = " ".join(_normalize(query).split())
+    # "Chapter 6" / "第六章" / "ch6" is one term, so "6" alone does not match every date.
+    terms = re.findall(r"chapter \d+|\S+", needle)
     results: list[SearchResult] = []
     if not needle:
         return results
@@ -807,7 +824,8 @@ def search_course_materials(query: str) -> list[SearchResult]:
                     for c in (module.get("contents") or [])
                     if isinstance(c, dict)
                 ]
-                haystack = " ".join([name, section_name, *filenames, module.get("description") or ""]).lower()
+                haystack = " ".join(_normalize(" ".join([name, section_name, *filenames,
+                                                          module.get("description") or ""])).split())
                 if needle in haystack or all(term in haystack for term in terms):
                     results.append(
                         {
@@ -932,19 +950,19 @@ def get_recent_activity(since: int | None = None) -> list[RecentActivity]:
 
         for inst in instances:
             updates = sorted(inst["updates"], key=lambda u: u.get("timeupdated") or 0, reverse=True)
-            when = max(u.get("timeupdated") or 0 for u in updates) or since
+            when = max(u.get("timeupdated") or 0 for u in updates)
             changes = ", ".join(dict.fromkeys(UPDATE_NAMES.get(u.get("name"), u.get("name") or "changed")
                                               for u in updates))
             module = modules.get(inst.get("id")) or {}
             if inst.get("contextlevel") == "module":
-                what = f"{module.get('name') or 'Activity ' + str(inst.get('id'))} ({module.get('modname', 'activity')})"
+                what = f"{_name(module.get('name')) or 'Activity ' + str(inst.get('id'))} ({module.get('modname', 'activity')})"
             else:
                 what = inst.get("contextlevel") or "course"
             activities.append(
                 {
                     "course": course["fullname"],
                     "type": module.get("modname") or inst.get("contextlevel") or "update",
-                    "description": f"{what}: {changes}",
+                    "description": f"{what}: {changes}" + ("" if when else " (time not given by Moodle)"),
                     "timestamp": when,
                     "timestamp_formatted": iso(when),
                     "url": module.get("url"),
@@ -954,6 +972,7 @@ def get_recent_activity(since: int | None = None) -> list[RecentActivity]:
     if errors and len(errors) == len(courses):
         raise errors[0]
 
+    # Newest first; changes without a time go last.
     activities.sort(key=lambda x: x["timestamp"], reverse=True)
     logger.info(f"Found {len(activities)} recent activities since {since}")
     return activities
@@ -1370,7 +1389,7 @@ def _extract_requirements_from_intro(intro: str | None) -> list[RequirementItem]
     requirements: list[RequirementItem] = []
     for piece in _requirement_pieces(text):
         lowered = piece.lower()
-        category = next((name for name, words in _CATEGORY_KEYWORDS if _mentions(lowered, words)), "information")
+        category = _category(lowered)
         if _mentions(lowered, _NOT_NEEDED):
             priority = "optional"
         elif _mentions(lowered, _MUST):
@@ -1481,6 +1500,7 @@ def find_relevant_materials(assignid: int) -> RelevantMaterials:
                         "url": r.get("url"),
                         "description": r.get("content"),
                         "section": None,
+                        "reason": "its name matches the assignment's name",
                     }
                 )
         except Exception as e:
@@ -1819,6 +1839,14 @@ _STOP_BIGRAMS = {
     "學期", "本學", "時間", "日期", "繳交", "前繳", "交期", "截止", "總分",
 }
 
+NEARBY_SECTIONS = 3
+
+
+def _site() -> str:
+    """https://moodle.example from the REST endpoint https://moodle.example/webservice/rest/server.php."""
+    return (MOODLE_URL or "").split("/webservice/")[0]
+
+
 # Activity types that hold something to read or watch.
 MATERIAL_TYPES = {"resource", "url", "page", "folder", "book", "imscp", "label"}
 
@@ -1838,7 +1866,7 @@ _CATEGORY_KEYWORDS = [
     ("format", ["format", "length", "words", "pages", "font", "spacing", "margin", "apa", "mla",
                 "docx", "pdf", "pptx", "zip", "filename",
                 "格式", "檔名", "命名", "頁數", "字數", "字體", "字型", "行距", "邊界", "版面", "封面",
-                "排版", "引用", "參考文獻", "формат", "обсяг", "сторінк", "шрифт"]),
+                "排版", "引用", "參考文獻", "標楷體", "明體", "正黑體", "times new roman", "формат", "обсяг", "сторінк", "шрифт"]),
     ("deadline", ["deadline", "due", "no later than", "late",
                   "期限", "截止", "到期", "逾期", "遲交", "補交", "дедлайн", "не пізніш"]),
     ("constraint", ["must", "required", "mandatory", "limit", "maximum", "minimum", "at least", "no more than",
@@ -1886,7 +1914,7 @@ def _normalize(text: str) -> str:
         return f" chapter {number} " if number is not None else match.group(0)
 
     lowered = re.sub(r"第\s*([零一二三四五六七八九十\d]{1,3})\s*章", chapter, text.lower())
-    return re.sub(r"\bch(?:apter|ap)?\.?\s*(\d{1,2})\b", chapter, lowered)
+    return re.sub(r"(?<![a-z])ch(?:apter|ap)?[\s_.\-]*(\d{1,2})(?!\d)", chapter, lowered)
 
 
 def _keywords(text: str | None, limit: int = 30) -> list[str]:
@@ -1916,10 +1944,14 @@ def _keyword_score(text: str, keywords: list[str]) -> float:
 
 
 def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem]:
-    """Course materials for an assignment: those near it in the course, and those that share its words.
+    """Course materials for an assignment, each with the reason it was picked.
 
-    Teachers put an assignment in the week it is set, so the slides and handouts of that week
-    and the weeks before it come first; words in the assignment's name and description add to it.
+    Two signals, both guesses: where the assignment sits in the course (in many courses the
+    slides of the same section, or of the sections just before it, go with it) and words it
+    shares with a material. Where the assignment sits says nothing when it is in a section
+    of assignments (a "作業區"), so then only shared words count. Files attached to the
+    assignment come first. Nothing is listed on neither signal: an empty list means no match,
+    not that the course has no materials.
     """
     sections = _raw_contents(assignment["courseid"])
     name_keywords = _keywords(assignment["name"])
@@ -1927,6 +1959,12 @@ def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem
 
     home = next((i for i, section in enumerate(sections) for m in section.get("modules") or []
                  if m.get("modname") == "assign" and m.get("instance") == assignment["id"]), None)
+    if home is not None:
+        modules = sections[home].get("modules") or []
+        assignments_here = sum(1 for m in modules if m.get("modname") == "assign")
+        materials_here = sum(1 for m in modules if m.get("modname") in MATERIAL_TYPES - {"label"})
+        if home == 0 or (assignments_here >= 3 and materials_here == 0):
+            home = None
 
     items: list[tuple[float, int, MaterialItem]] = []
     order = 0
@@ -1939,16 +1977,23 @@ def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem
             name = _text(module.get("name"), plain=True) or ""
             filenames = " ".join(c.get("filename", "") for c in module.get("contents") or [] if isinstance(c, dict))
             text = f"{section_name} {name} {filenames} {html_to_text(module.get('description')) or ''}"
+            shared = [k for k in name_keywords + intro_keywords if k in _normalize(text)]
             words = 0.7 * _keyword_score(text, name_keywords) + 0.3 * _keyword_score(text, intro_keywords)
-            if home is None:
-                score = words
-            else:
-                distance = home - index  # weeks before the assignment count more than weeks after it
-                nearness = 1 / (1 + distance) if distance >= 0 else 0.25 / (1 - distance)
-                score = 0.6 * nearness + 0.4 * words
-            if module.get("modname") == "label" and words == 0:
-                continue  # a label is only worth listing if it is about the assignment
-            if score <= 0:
+
+            nearness, reasons = 0.0, []
+            if home is not None and index != 0:
+                distance = home - index
+                if 0 <= distance <= NEARBY_SECTIONS:
+                    nearness = 1 / (1 + distance)
+                    reasons.append("in the same section as the assignment" if distance == 0
+                                   else f"{distance} section(s) before the assignment")
+                elif distance == -1:
+                    nearness = 0.125
+                    reasons.append("in the section after the assignment")
+            if shared:
+                reasons.append("shares: " + ", ".join(shared[:5]))
+            score = 0.6 * nearness + 0.4 * words if home is not None else words
+            if score <= 0 or (module.get("modname") == "label" and not shared):
                 continue
             items.append((score, order, {
                 "title": name or section_name,
@@ -1958,10 +2003,50 @@ def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem
                 "url": module.get("url"),
                 "description": short_description(module.get("description")),
                 "section": section_name,
+                "reason": "; ".join(reasons),
             }))
 
     items.sort(key=lambda item: (-item[0], item[1]))
-    return [item for _, _, item in items[:limit]]
+    found = [item for _, _, item in items[:limit]]
+
+    section = next((section.get("name") or "" for section in sections for m in section.get("modules") or []
+                    if m.get("modname") == "assign" and m.get("instance") == assignment["id"]), None)
+    attached = [{
+        "title": filename,
+        "type": "attachment",
+        "course_name": assignment["coursename"],
+        "relevance_score": 1.0,
+        "url": f"{_site()}/mod/assign/view.php?id={assignment['cmid']}" if assignment["cmid"] and _site() else None,
+        "description": f"read_course_file(courseid={assignment['courseid']}, moduleid={assignment['cmid']}, "
+                       f"filename={filename!r})",
+        "section": section,
+        "reason": "attached to the assignment",
+    } for filename in assignment.get("attachments") or []]
+    return (attached + found)[:limit]
+
+
+_LABEL_KEYWORDS = [
+    # A "標籤：" at the start of a piece says what it is about better than the words after it.
+    ("deadline", ["期限", "截止", "日期", "deadline", "due"]),
+    ("format", ["格式", "檔名", "命名", "頁數", "字體", "字型", "邊界", "行距", "段落", "版面", "圖表", "排版", "封面",
+                "引用", "參考文獻", "format", "font", "file name", "filename"]),
+    ("evaluation", ["評分", "配分", "佔分", "占分", "計分", "成績", "評量", "grading", "rubric"]),
+    ("constraint", ["抄襲", "倫理", "禁止", "限制", "原則", "plagiarism", "rules"]),
+    ("information", ["平台", "地點", "教室", "platform", "location"]),
+    ("deliverable", ["繳交", "上傳", "需包含", "內容", "submission", "deliverable"]),
+]
+_WEIGHT = re.compile(r"[（(]\s*(?:佔分|占分|配分)?\s*\d{1,3}\s*%\s*[）)]")
+
+
+def _category(lowered: str) -> str:
+    label, colon, _ = lowered.partition("：")
+    if colon and len(label) <= 12:
+        found = next((name for name, words in _LABEL_KEYWORDS if _mentions(label, words)), None)
+        if found:
+            return found
+    if _WEIGHT.search(lowered):
+        return "evaluation"
+    return next((name for name, words in _CATEGORY_KEYWORDS if _mentions(lowered, words)), "information")
 
 
 def _mentions(lowered: str, words: list[str]) -> bool:
@@ -1975,7 +2060,8 @@ def _requirement_pieces(text: str) -> list[str]:
     for line in text.splitlines():
         # A numbered item or a "label：" in the middle of a line starts a new piece.
         line = re.sub(rf"\s+(?={_INLINE_ENUMERATOR})", "\n", line)
-        line = re.sub(r"[ \t　]+(?=[^\s：:，。、；]{2,8}：)", "\n", line)
+        # (Not after an English word: "生成式 AI 使用原則：" is one label.)
+        line = re.sub(r"(?<=[^\x00-\x7f])[ \t\u3000]+(?=[^\s：:，。、；]{2,8}：)", "\n", line)
         for part in line.split("\n"):
             for sentence in re.split(r"(?<=[。！？；])\s*|(?<=[.!?;])\s+(?=[A-Z" + _CJK + "])", part):
                 sentence = re.sub(rf"^\s*(?:[-•*·▪●○]\s*|{_ENUMERATOR}\s*)", "", sentence).strip()
@@ -2064,11 +2150,20 @@ def _decompose(assignment: Assignment, requirements: AssignmentRequirements,
                "low", "review", [understand])
 
     previous = [plan, *[d for d in after_research if d != understand]]
-    for deliverable in requirements["deliverables"][:5]:
-        short = deliverable if len(deliverable) <= 60 else deliverable[:60] + "..."
-        previous = [add(f"Complete: {short}",
-                        f"Work on: {deliverable}. Keep to the format and rules in the description.",
-                        "high", "writing", previous)]
+    # Short weighted items ("第一部分、...（25%）", "Correctness (60%)") are the parts the work is
+    # graded on, whether parts of a report or criteria of a rubric: work through them one by one.
+    parts = [r["requirement"] for r in requirements["requirements"]
+             if r["category"] == "evaluation" and _WEIGHT.search(r["requirement"]) and len(r["requirement"]) <= 40]
+    if len(parts) >= 2:
+        for part in parts[:6]:
+            previous = [add(f"Work on: {part}", f"Work on '{part}', as the description asks.",
+                            "high", "writing", previous)]
+    else:
+        for deliverable in requirements["deliverables"][:5]:
+            short = deliverable if len(deliverable) <= 60 else deliverable[:60] + "..."
+            previous = [add(f"Complete: {short}",
+                            f"Work on: {deliverable}. Keep to the format and rules in the description.",
+                            "high", "writing", previous)]
 
     checks = requirements["constraints"][:3]
     review_all = add("Review and refine",

@@ -6,6 +6,7 @@ downloading, ``read_course_file`` fetches a file into memory and returns its tex
 or the image itself.
 """
 
+import html
 import io
 from pathlib import PurePosixPath
 import re
@@ -18,7 +19,7 @@ import requests
 from typing_extensions import TypedDict
 
 from .activities import html_to_text
-from .moodle import APIFunction, MOODLE_URL, get_moodle_api_data, get_token
+from .moodle import APIFunction, MOODLE_URL, MoodleAPIError, get_moodle_api_data, get_token
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 # Cloudflare and other proxies cut requests off at about 100 seconds; leave room to parse.
@@ -69,23 +70,44 @@ class CourseFile(TypedDict):
     readable: bool
 
 
+def _metadata(moduleid: int, module: str, section: str, item: dict) -> dict:
+    metadata = {"moduleid": moduleid, "module": html.unescape(module or ""),
+                "section": html.unescape(section or ""), "filename": item["filename"],
+                "filepath": item.get("filepath", "/"),
+                "filesize": item.get("filesize", 0),
+                "mimetype": item.get("mimetype", ""),
+                "timemodified": item.get("timemodified", 0)}
+    metadata["readable"] = _kind(metadata) is not None
+    return metadata
+
+
 def _files(courseid: int):
+    """Every file of a course: those of its resources and folders, then those attached to assignments."""
     if courseid <= 0:
         raise FileReadError("courseid must be positive")
     sections = get_moodle_api_data(APIFunction.core_course_get_contents,
                                   params={"courseid": courseid})
+    section_of: dict[int, str] = {}
     for section in sections:
         for module in section.get("modules", []):
+            section_of[module.get("id")] = section.get("name", "")
             for item in module.get("contents") or []:
                 if item.get("type") == "file" and item.get("fileurl"):
-                    metadata = {"moduleid": module["id"], "module": module["name"],
-                                "section": section["name"], "filename": item["filename"],
-                                "filepath": item.get("filepath", "/"),
-                                "filesize": item.get("filesize", 0),
-                                "mimetype": item.get("mimetype", ""),
-                                "timemodified": item.get("timemodified", 0)}
-                    metadata["readable"] = _kind(metadata) is not None
-                    yield metadata, item["fileurl"]
+                    yield _metadata(module["id"], module["name"], section.get("name", ""), item), item["fileurl"]
+
+    # An assignment's handout is often attached to the assignment rather than posted as a file.
+    try:
+        data = get_moodle_api_data(APIFunction.mod_assign_get_assignments, params={"courseids[0]": courseid})
+    except MoodleAPIError:
+        return
+    if not isinstance(data, dict):
+        return
+    for course in data.get("courses") or []:
+        for assign in course.get("assignments") or []:
+            cmid = assign.get("cmid")
+            for item in assign.get("introattachments") or []:
+                if item.get("fileurl") and item.get("filename") and cmid in section_of:
+                    yield _metadata(cmid, assign.get("name", ""), section_of[cmid], item), item["fileurl"]
 
 
 def list_course_files(courseid: int) -> list[CourseFile]:

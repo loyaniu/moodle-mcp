@@ -10,15 +10,20 @@ NOW = int(time.time())
 DAY = 86400
 USER = 42
 CALC, DISCRETE = 20074, 20081
+# A course organised differently: by topic, with every assignment in one section.
+PROG = 20090
 
 WORD_HTML = ('<p class="MsoNormal" style="margin-top: 3.0pt;"><span lang="EN-US" style="font-size: 12.0pt;">'
              'Due date: Dec. 4</span><span style="font-family: 標楷體;">　繳交期限：</span></p>\r\n'
              '<p class="MsoNormal"><span lang="EN-US">Total: 4 pts</span><span>　總分：4 分</span></p>')
 REPORT_HTML = ("<p>各位同學好，本學期期末報告以「電腦資訊相關前沿發展的研究」為主題。</p>"
-               "<p>一、 繳交資訊 繳交期限： 2026 年 12 月 27 日 23:59 前。 檔案格式： 僅接受 PDF 檔。</p>"
+               "<p>一、 繳交資訊 繳交期限： 2026 年 12 月 27 日 23:59 前（逾期一律以 0 分計算）。 "
+               "檔案格式： 僅接受 PDF 檔（上傳 Word 檔斟酌扣分）。</p>"
                "<p>二、 版面與格式規範（佔分 15%） 頁數限制： 正文 10 頁。 字體與大小： 內文一律 12 pt。</p>"
                "<p>三、 報告內容架構（佔分 85%） 請務必依照以下五個章節順序撰寫。</p>"
-               "<p>四、 學術倫理 嚴禁抄襲：相似度過高者以 0 分計算。</p>")
+               "<p>第一部分、前沿技術背景與核心描述（25%） 問題痛點： 該技術旨在解決什麼問題？</p>"
+               "<p>第二部分、相關學術論文研究（25%） 文獻回顧： 至少選讀 2 篇相關論文。</p>"
+               "<p>四、 學術倫理 嚴禁抄襲：相似度過高者以 0 分計算。 生成式 AI 使用原則： 嚴禁由 AI 直接生成整段內文。</p>")
 EXAM_HTML = ('<table><tbody><tr><td><p><strong>Exam time</strong></p></td><td><p>2026/12/21 1:20 – 3:10 PM'
              '</p></td></tr><tr><td><p>Points</p></td><td><p>110 points</p></td></tr></tbody></table>')
 
@@ -28,6 +33,9 @@ COURSES = [
      "startdate": NOW - 100 * DAY, "enddate": NOW + 30 * DAY},
     {"id": DISCRETE, "fullname": "115.1【資工系】CS3003302 離散數學",
      "shortname": "[TaiwanTech] 離散數學 Discrete Mathematics (1151CS3003302)", "progress": None,
+     "startdate": NOW - 100 * DAY, "enddate": NOW + 30 * DAY},
+    {"id": PROG, "fullname": "115.1【資工系】CS1003399 程式設計 Programming",
+     "shortname": "[TaiwanTech] 程式設計 Programming (1151CS1003399)", "progress": None,
      "startdate": NOW - 100 * DAY, "enddate": NOW + 30 * DAY},
 ]
 
@@ -57,6 +65,7 @@ CONTENTS = {
         {"id": 7, "name": "11月 30日 - 12月 6日", "section": 13, "summary": "", "modules": [
             module(380001, "Slides for 20261130", "resource", 7004, contents=pdf("20261130.pdf", NOW - 13 * DAY)),
             module(376616, "HW4", "assign", 58252),
+            module(380002, "Quiz &amp; Solution", "resource", 7005, contents=pdf("quiz.pdf", NOW - 12 * DAY)),
             module(377001, "Lab11", "assign", 58306)]},
         {"id": 3, "name": "12月 7日 - 12月 13日", "section": 14, "summary": "<p>第六章 積分應用</p>", "modules": [
             module(380217, "Slides for 20261207", "resource", 7002,
@@ -72,13 +81,36 @@ CONTENTS = {
         {"id": 5, "name": "一般", "section": 0, "summary": "", "modules": [
             module(345791, "公告", "forum", 9002),
             module(362945, "syllabusMath202609", "resource", 7101, contents=pdf("syllabus.pdf", NOW - 99 * DAY))]},
+        {"id": 8, "name": "11月 23日 - 11月 29日", "section": 12, "summary": "", "modules": [
+            module(377284, "7ppt", "resource", 7102, contents=pdf("Chapter7_m.pdf", NOW - 20 * DAY))]},
         {"id": 6, "name": "09月 28日 - 10月 4日", "section": 4, "summary": "", "modules": [
             module(366020, "小考1個人成績", "assign", 56261)]},
     ],
 }
 
+CONTENTS[PROG] = [
+    {"id": 9, "name": "一般", "section": 0, "summary": "", "modules": [
+        module(390100, "課程講義 Chapter 1-3", "resource", 7201, contents=pdf("slides_ch1-3.pdf", NOW - 90 * DAY)),
+        module(390101, "第五章 遞迴", "resource", 7202, contents=pdf("recursion.pdf", NOW - 60 * DAY))]},
+    {"id": 10, "name": "作業繳交區", "section": 1, "summary": "", "modules": [
+        module(390001, "HW1", "assign", 60001), module(390002, "HW2", "assign", 60002),
+        module(390003, "HW3 遞迴", "assign", 60003)]},
+    {"id": 11, "name": "第六章 指標", "section": 2, "summary": "", "modules": [
+        module(390102, "Pointers slides", "resource", 7203, contents=pdf("pointers.pdf", NOW - 30 * DAY))]},
+]
+RUBRIC_HTML = ("<p>Implement merge sort recursively.</p><ul><li>Correctness (60%)</li><li>Coding style (20%)</li>"
+               "<li>Report (20%)</li></ul><p>Late submissions lose 10% per day.</p>")
+
 # mod_assign_get_assignments; "nosubmissions": 1 marks a grade-only container.
 ASSIGNMENTS = {
+    PROG: [
+        {"id": 60001, "cmid": 390001, "name": "HW1", "duedate": NOW - 70 * DAY, "cutoffdate": 0, "intro": "",
+         "nosubmissions": 0},
+        {"id": 60002, "cmid": 390002, "name": "HW2", "duedate": NOW - 50 * DAY, "cutoffdate": 0, "intro": "",
+         "nosubmissions": 0},
+        {"id": 60003, "cmid": 390003, "name": "HW3 遞迴", "duedate": NOW - 40 * DAY, "cutoffdate": 0,
+         "intro": RUBRIC_HTML, "nosubmissions": 0},
+    ],
     CALC: [
         {"id": 55098, "cmid": 359194, "name": "HW1", "duedate": NOW - 80 * DAY, "cutoffdate": 0,
          "intro": "<p>Topic: Function</p>", "nosubmissions": 0},
@@ -89,7 +121,10 @@ ASSIGNMENTS = {
         {"id": 58753, "cmid": 378728, "name": "期末報告", "duedate": NOW + 13 * DAY, "cutoffdate": 0,
          "intro": REPORT_HTML, "nosubmissions": 0},
         {"id": 58306, "cmid": 377001, "name": "Lab11", "duedate": NOW - 12 * DAY, "cutoffdate": 0,
-         "intro": "", "nosubmissions": 0},
+         "intro": "", "nosubmissions": 0, "introattachments": [
+             {"filename": "Lab11.pdf", "filepath": "/", "filesize": 1000, "mimetype": "application/pdf",
+              "timemodified": NOW - 20 * DAY,
+              "fileurl": "https://m/webservice/pluginfile.php/9/mod_assign/introattachment/0/Lab11.pdf"}]},
     ],
     DISCRETE: [
         {"id": 56261, "cmid": 366020, "name": "小考1個人成績", "duedate": 0, "cutoffdate": 0,
@@ -114,6 +149,9 @@ SUBMISSIONS = {
     58753: submission("new"),                                                # upcoming
     58306: submission("new"),                                                # overdue
     56261: submission("new", graded=True, graded_at=NOW - 60 * DAY),         # grade container
+    60001: submission("submitted", graded=True, graded_at=NOW - 60 * DAY),
+    60002: submission("submitted", graded=True, graded_at=NOW - 45 * DAY),
+    60003: submission("submitted", graded=True, graded_at=NOW - 35 * DAY),
 }
 
 QUIZZES = {"quizzes": [{"id": 3001, "coursemodule": 376621, "course": CALC, "name": "Final Exam.",
@@ -185,7 +223,11 @@ def respond(function, params=None):
                 {"name": "configuration", "timeupdated": NOW - 6 * DAY, "itemids": []},
                 {"name": "fileupdated", "timeupdated": NOW - 6 * DAY + 60, "itemids": [1]}]},
             {"contextlevel": "module", "id": 376616, "updates": [
-                {"name": "gradeitems", "timeupdated": NOW - 2 * DAY, "itemids": [5]}]}], "warnings": []}
+                {"name": "gradeitems", "timeupdated": NOW - 2 * DAY, "itemids": [5]},
+                {"name": "grades", "itemids": [5]}]},
+            # Moodle gives no time for new posts.
+            {"contextlevel": "module", "id": 345784, "updates": [{"name": "discussions", "itemids": [2]}]}],
+            "warnings": []}
     if name == "core_completion_get_course_completion_status":
         from moodle_mcp.moodle import MoodleAPIError
         raise MoodleAPIError("nocriteriaset", "No completion criteria set for this course", name)
