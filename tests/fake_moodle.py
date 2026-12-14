@@ -10,6 +10,8 @@ NOW = int(time.time())
 DAY = 86400
 USER = 42
 CALC, DISCRETE = 20074, 20081
+# A course organised differently: by topic, with every assignment in one section.
+PROG = 20090
 
 WORD_HTML = ('<p class="MsoNormal" style="margin-top: 3.0pt;"><span lang="EN-US" style="font-size: 12.0pt;">'
              'Due date: Dec. 4</span><span style="font-family: 標楷體;">　繳交期限：</span></p>\r\n'
@@ -31,6 +33,9 @@ COURSES = [
      "startdate": NOW - 100 * DAY, "enddate": NOW + 30 * DAY},
     {"id": DISCRETE, "fullname": "115.1【資工系】CS3003302 離散數學",
      "shortname": "[TaiwanTech] 離散數學 Discrete Mathematics (1151CS3003302)", "progress": None,
+     "startdate": NOW - 100 * DAY, "enddate": NOW + 30 * DAY},
+    {"id": PROG, "fullname": "115.1【資工系】CS1003399 程式設計 Programming",
+     "shortname": "[TaiwanTech] 程式設計 Programming (1151CS1003399)", "progress": None,
      "startdate": NOW - 100 * DAY, "enddate": NOW + 30 * DAY},
 ]
 
@@ -83,8 +88,29 @@ CONTENTS = {
     ],
 }
 
+CONTENTS[PROG] = [
+    {"id": 9, "name": "一般", "section": 0, "summary": "", "modules": [
+        module(390100, "課程講義 Chapter 1-3", "resource", 7201, contents=pdf("slides_ch1-3.pdf", NOW - 90 * DAY)),
+        module(390101, "第五章 遞迴", "resource", 7202, contents=pdf("recursion.pdf", NOW - 60 * DAY))]},
+    {"id": 10, "name": "作業繳交區", "section": 1, "summary": "", "modules": [
+        module(390001, "HW1", "assign", 60001), module(390002, "HW2", "assign", 60002),
+        module(390003, "HW3 遞迴", "assign", 60003)]},
+    {"id": 11, "name": "第六章 指標", "section": 2, "summary": "", "modules": [
+        module(390102, "Pointers slides", "resource", 7203, contents=pdf("pointers.pdf", NOW - 30 * DAY))]},
+]
+RUBRIC_HTML = ("<p>Implement merge sort recursively.</p><ul><li>Correctness (60%)</li><li>Coding style (20%)</li>"
+               "<li>Report (20%)</li></ul><p>Late submissions lose 10% per day.</p>")
+
 # mod_assign_get_assignments; "nosubmissions": 1 marks a grade-only container.
 ASSIGNMENTS = {
+    PROG: [
+        {"id": 60001, "cmid": 390001, "name": "HW1", "duedate": NOW - 70 * DAY, "cutoffdate": 0, "intro": "",
+         "nosubmissions": 0},
+        {"id": 60002, "cmid": 390002, "name": "HW2", "duedate": NOW - 50 * DAY, "cutoffdate": 0, "intro": "",
+         "nosubmissions": 0},
+        {"id": 60003, "cmid": 390003, "name": "HW3 遞迴", "duedate": NOW - 40 * DAY, "cutoffdate": 0,
+         "intro": RUBRIC_HTML, "nosubmissions": 0},
+    ],
     CALC: [
         {"id": 55098, "cmid": 359194, "name": "HW1", "duedate": NOW - 80 * DAY, "cutoffdate": 0,
          "intro": "<p>Topic: Function</p>", "nosubmissions": 0},
@@ -123,6 +149,9 @@ SUBMISSIONS = {
     58753: submission("new"),                                                # upcoming
     58306: submission("new"),                                                # overdue
     56261: submission("new", graded=True, graded_at=NOW - 60 * DAY),         # grade container
+    60001: submission("submitted", graded=True, graded_at=NOW - 60 * DAY),
+    60002: submission("submitted", graded=True, graded_at=NOW - 45 * DAY),
+    60003: submission("submitted", graded=True, graded_at=NOW - 35 * DAY),
 }
 
 QUIZZES = {"quizzes": [{"id": 3001, "coursemodule": 376621, "course": CALC, "name": "Final Exam.",

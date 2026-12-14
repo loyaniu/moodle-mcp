@@ -278,7 +278,8 @@ def test_chapter_in_a_file_name_is_found():
 
 def test_search_treats_a_chapter_as_one_term():
     data, _ = run("search_course_materials", {"query": "Chapter 6"})
-    assert [r["title"] for r in data] == ["Bilingual Terminology (Chapter 6 Integrals)"]
+    # The second is in the programming course's section "第六章 指標".
+    assert [r["title"] for r in data] == ["Bilingual Terminology (Chapter 6 Integrals)", "Pointers slides"]
     data, _ = run("search_course_materials", {"query": "第七章"})
     assert [r["title"] for r in data] == ["7ppt"]
 
@@ -286,6 +287,44 @@ def test_search_treats_a_chapter_as_one_term():
 def test_a_report_in_parts_is_written_part_by_part():
     data, _ = run("decompose_task")
     titles = [s["title"] for s in data["subtasks"]]
-    assert "Write: 第一部分、前沿技術背景與核心描述（25%）" in titles
-    assert "Write: 第二部分、相關學術論文研究（25%）" in titles
+    assert "Work on: 第一部分、前沿技術背景與核心描述（25%）" in titles
+    assert "Work on: 第二部分、相關學術論文研究（25%）" in titles
     assert not any(t.startswith("Complete:") for t in titles)
+
+
+# The programming course is organised another way: by topic, with all assignments in one
+# "作業繳交區" section and lecture files in the general section. Where an assignment sits says
+# nothing there, so only shared words may pick materials, and no match must mean no list.
+
+def test_an_assignments_section_says_nothing_about_materials():
+    data, _ = run("find_relevant_materials", {"assignid": 60003})
+    items = data["course_content_items"]
+    assert [m["title"] for m in items] == ["第五章 遞迴"]
+    assert items[0]["reason"] == "shares: 遞迴"
+
+
+def test_no_shared_words_and_no_place_means_no_materials():
+    data, _ = run("find_relevant_materials", {"assignid": 60001})
+    assert data["course_content_items"] == []
+
+
+def test_materials_say_why_they_were_picked():
+    data, _ = run("find_relevant_materials")
+    reasons = {m["title"]: m["reason"] for m in data["course_content_items"]}
+    assert reasons["Slides for 20261207"] == "in the same section as the assignment"
+    assert reasons["Slides for 20261130"] == "1 section(s) before the assignment"
+
+
+def test_an_english_rubric_is_read_as_criteria():
+    data, _ = run("extract_assignment_requirements", {"assignid": 60003})
+    assert data["evaluation_criteria"][:3] == ["Correctness (60%)", "Coding style (20%)", "Report (20%)"]
+    steps, _ = run("decompose_task", {"assignid": 60003})
+    assert [s["title"] for s in steps["subtasks"] if s["category"] == "writing"] == [
+        "Work on: Correctness (60%)", "Work on: Coding style (20%)", "Work on: Report (20%)"]
+
+
+def test_the_other_course_changes_no_summary():
+    progress, _ = run("get_course_progress", {"courseid": fake.PROG})
+    assert progress[0]["progress_percentage"] == 100.0 and progress[0]["basis"] == "assignments submitted"
+    tasks, _ = run("get_actionable_tasks")
+    assert not any(t["course"].startswith("115.1【資工系】CS1003399") for t in tasks)

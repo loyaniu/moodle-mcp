@@ -186,20 +186,25 @@ def analyze_assignment(assignid: int) -> api.AssignmentAnalysis:
 
 @mcp.tool()
 def extract_assignment_requirements(assignid: int) -> api.AssignmentRequirements:
-    """Extract and structure requirements, deliverables, constraints, and evaluation criteria from an assignment description"""
+    """Split an assignment description into requirements, deliverables, constraints, evaluation criteria and
+    deadlines. Categories and priorities are keyword guesses (English and Chinese) and teachers write
+    descriptions in many ways: intro has the full text, so check against it."""
     return api.extract_assignment_requirements(assignid)
 
 
 @mcp.tool()
 def find_relevant_materials(assignid: int) -> api.RelevantMaterials:
-    """Course materials for an assignment: the slides and handouts of the week it was set and the weeks
-    before it come first, then those sharing its words; plus matches for its name in other courses"""
+    """Course materials that may go with an assignment, each with the reason it was picked: files attached
+    to the assignment, materials in its section or the few sections before it (not when it sits in a
+    section of assignments), and materials sharing its words. These are guesses; an empty list means no
+    match, not that the course has nothing relevant."""
     return api.find_relevant_materials(assignid)
 
 
 @mcp.tool()
 def decompose_task(assignid: int) -> api.TaskDecomposition:
-    """Break down an assignment into subtasks with estimated effort, dependencies, and critical path"""
+    """A generic plan of subtasks for an assignment (understand, review materials, the graded parts or
+    deliverables found in the description, review, submit), with effort guesses and a critical path"""
     return api.decompose_task(assignid)
 
 

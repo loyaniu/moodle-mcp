@@ -312,6 +312,7 @@ class MaterialItem(TypedDict):
     url: str | None
     description: str | None
     section: str | None  # which course section it's in
+    reason: str  # why it was picked: where it sits relative to the assignment, words it shares
 
 
 class RelevantMaterials(TypedDict):
@@ -1499,6 +1500,7 @@ def find_relevant_materials(assignid: int) -> RelevantMaterials:
                         "url": r.get("url"),
                         "description": r.get("content"),
                         "section": None,
+                        "reason": "its name matches the assignment's name",
                     }
                 )
         except Exception as e:
@@ -1837,7 +1839,7 @@ _STOP_BIGRAMS = {
     "學期", "本學", "時間", "日期", "繳交", "前繳", "交期", "截止", "總分",
 }
 
-NEARBY_WEEKS = 3
+NEARBY_SECTIONS = 3
 
 
 def _site() -> str:
@@ -1942,10 +1944,14 @@ def _keyword_score(text: str, keywords: list[str]) -> float:
 
 
 def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem]:
-    """Course materials for an assignment: those near it in the course, and those that share its words.
+    """Course materials for an assignment, each with the reason it was picked.
 
-    Teachers put an assignment in the week it is set, so the slides and handouts of that week
-    and the weeks before it come first; words in the assignment's name and description add to it.
+    Two signals, both guesses: where the assignment sits in the course (in many courses the
+    slides of the same section, or of the sections just before it, go with it) and words it
+    shares with a material. Where the assignment sits says nothing when it is in a section
+    of assignments (a "作業區"), so then only shared words count. Files attached to the
+    assignment come first. Nothing is listed on neither signal: an empty list means no match,
+    not that the course has no materials.
     """
     sections = _raw_contents(assignment["courseid"])
     name_keywords = _keywords(assignment["name"])
@@ -1953,6 +1959,12 @@ def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem
 
     home = next((i for i, section in enumerate(sections) for m in section.get("modules") or []
                  if m.get("modname") == "assign" and m.get("instance") == assignment["id"]), None)
+    if home is not None:
+        modules = sections[home].get("modules") or []
+        assignments_here = sum(1 for m in modules if m.get("modname") == "assign")
+        materials_here = sum(1 for m in modules if m.get("modname") in MATERIAL_TYPES - {"label"})
+        if home == 0 or (assignments_here >= 3 and materials_here == 0):
+            home = None
 
     items: list[tuple[float, int, MaterialItem]] = []
     order = 0
@@ -1965,21 +1977,23 @@ def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem
             name = _text(module.get("name"), plain=True) or ""
             filenames = " ".join(c.get("filename", "") for c in module.get("contents") or [] if isinstance(c, dict))
             text = f"{section_name} {name} {filenames} {html_to_text(module.get('description')) or ''}"
+            shared = [k for k in name_keywords + intro_keywords if k in _normalize(text)]
             words = 0.7 * _keyword_score(text, name_keywords) + 0.3 * _keyword_score(text, intro_keywords)
-            if home is None:
-                score = words
-            else:
-                # The assignment's week and the three before it; the general section and far-away
-                # weeks only count when they share words with the assignment.
+
+            nearness, reasons = 0.0, []
+            if home is not None and index != 0:
                 distance = home - index
-                if index == 0 or not -1 <= distance <= NEARBY_WEEKS:
-                    nearness = 0.0
-                else:
-                    nearness = 1 / (1 + distance) if distance >= 0 else 0.25 / (1 - distance)
-                score = 0.6 * nearness + 0.4 * words
-            if module.get("modname") == "label" and words == 0:
-                continue  # a label is only worth listing if it is about the assignment
-            if score <= 0:
+                if 0 <= distance <= NEARBY_SECTIONS:
+                    nearness = 1 / (1 + distance)
+                    reasons.append("in the same section as the assignment" if distance == 0
+                                   else f"{distance} section(s) before the assignment")
+                elif distance == -1:
+                    nearness = 0.125
+                    reasons.append("in the section after the assignment")
+            if shared:
+                reasons.append("shares: " + ", ".join(shared[:5]))
+            score = 0.6 * nearness + 0.4 * words if home is not None else words
+            if score <= 0 or (module.get("modname") == "label" and not shared):
                 continue
             items.append((score, order, {
                 "title": name or section_name,
@@ -1989,12 +2003,12 @@ def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem
                 "url": module.get("url"),
                 "description": short_description(module.get("description")),
                 "section": section_name,
+                "reason": "; ".join(reasons),
             }))
 
     items.sort(key=lambda item: (-item[0], item[1]))
     found = [item for _, _, item in items[:limit]]
 
-    # Files attached to the assignment itself are usually the handout: put them first.
     section = next((section.get("name") or "" for section in sections for m in section.get("modules") or []
                     if m.get("modname") == "assign" and m.get("instance") == assignment["id"]), None)
     attached = [{
@@ -2003,9 +2017,10 @@ def _materials_for(assignment: Assignment, limit: int = 10) -> list[MaterialItem
         "course_name": assignment["coursename"],
         "relevance_score": 1.0,
         "url": f"{_site()}/mod/assign/view.php?id={assignment['cmid']}" if assignment["cmid"] and _site() else None,
-        "description": f"Attached to the assignment: read_course_file(courseid={assignment['courseid']}, "
-                       f"moduleid={assignment['cmid']}, filename={filename!r})",
+        "description": f"read_course_file(courseid={assignment['courseid']}, moduleid={assignment['cmid']}, "
+                       f"filename={filename!r})",
         "section": section,
+        "reason": "attached to the assignment",
     } for filename in assignment.get("attachments") or []]
     return (attached + found)[:limit]
 
@@ -2135,12 +2150,13 @@ def _decompose(assignment: Assignment, requirements: AssignmentRequirements,
                "low", "review", [understand])
 
     previous = [plan, *[d for d in after_research if d != understand]]
-    # A report described part by part ("第一部分、...（25%）") is written part by part.
+    # Short weighted items ("第一部分、...（25%）", "Correctness (60%)") are the parts the work is
+    # graded on, whether parts of a report or criteria of a rubric: work through them one by one.
     parts = [r["requirement"] for r in requirements["requirements"]
              if r["category"] == "evaluation" and _WEIGHT.search(r["requirement"]) and len(r["requirement"]) <= 40]
     if len(parts) >= 2:
         for part in parts[:6]:
-            previous = [add(f"Write: {part}", f"Write the part '{part}' as the description asks.",
+            previous = [add(f"Work on: {part}", f"Work on '{part}', as the description asks.",
                             "high", "writing", previous)]
     else:
         for deliverable in requirements["deliverables"][:5]:
