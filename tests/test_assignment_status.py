@@ -75,7 +75,10 @@ def test_missing_or_null_lastattempt(monkeypatch):
             "extensionduedate": 0,
             "late": False,
             "submitted": False,
+            "submitted_at": 0,
             "graded": False,
+            "grade": None,
+            "graded_at": 0,
         }
 
 

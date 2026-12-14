@@ -128,7 +128,7 @@ class FileToolTests(unittest.TestCase):
         self.assertNotIn("Alpha", text)
 
         [text] = self.read("notes.pdf", data, "application/pdf", max_chars=1000)
-        self.assertIn("Showing pages 1 of 3.", text)
+        self.assertIn("Showing page 1 of 3.", text)
         self.assertIn('call again with pages="2-"', text)
         self.assertNotIn("Beta", text)
         self.assertNotIn(TOKEN, text)
@@ -288,3 +288,78 @@ class FileToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# A Word equation, ∫_0^1 x^2 dx = 1/3, as Word stores it (Office Math XML).
+EQUATION = """<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <m:nary><m:naryPr><m:chr m:val="∫"/></m:naryPr>
+    <m:sub><m:r><m:t>0</m:t></m:r></m:sub><m:sup><m:r><m:t>1</m:t></m:r></m:sup>
+    <m:e><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>
+      <m:r><m:t>dx</m:t></m:r></m:e></m:nary>
+  <m:r><m:t>=</m:t></m:r>
+  <m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>3</m:t></m:r></m:den></m:f>
+</m:oMath>"""
+
+
+def make_docx_with_equation() -> bytes:
+    from docx.oxml import parse_xml
+
+    document = Document()
+    paragraph = document.add_paragraph("Show that ")
+    paragraph._p.append(parse_xml(EQUATION))
+    paragraph.add_run(" holds.")
+    table = document.add_table(rows=1, cols=1)
+    table.cell(0, 0).paragraphs[0]._p.append(parse_xml(EQUATION.replace("<m:t>3</m:t>", "<m:t>4</m:t>")))
+    output = io.BytesIO()
+    document.save(output)
+    return output.getvalue()
+
+
+def make_xlsx() -> bytes:
+    from datetime import datetime
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "成績"
+    sheet.append(["學號", "HW1", "HW2", "總分"])
+    sheet.append(["B11300001", 3.0, 3.5, "=B2+C2"])
+    sheet.append(["B11300002", 4, None, None])
+    other = workbook.create_sheet("Schedule")
+    other.append(["Exam", datetime(2026, 12, 21, 13, 20)])
+    output = io.BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+class MoreFileTypeTests(unittest.TestCase):
+    setUp, contents, read = FileToolTests.setUp, FileToolTests.contents, FileToolTests.read
+
+    def test_word_equations_are_kept(self):
+        text = self.read("hw.docx", make_docx_with_equation())[0]
+        self.assertIn("Show that ∫_0^1 x^2dx=1/3 holds.", text)
+        self.assertIn("∫_0^1 x^2dx=1/4", text)
+
+    def test_spreadsheets_are_read_sheet_by_sheet(self):
+        text = self.read("grades.xlsx", make_xlsx())[0]
+        self.assertIn("## Sheet: 成績\n學號 | HW1 | HW2 | 總分\nB11300001 | 3 | 3.5\n", text)
+        self.assertIn("B11300002 | 4\n", text)
+        self.assertIn("## Sheet: Schedule\nExam | 2026-12-21 13:20:00", text)
+
+    def test_web_pages_are_read_as_text(self):
+        page = (b"<html><head><title>Lab 3</title><style>p{color:red}</style><script>var x=1;</script></head>"
+                b"<body><h1>Lab 3</h1><p>Use <b>&lt;stdio.h&gt;</b> only.</p></body></html>")
+        text = self.read("lab3.html", page, mimetype="text/html")[0]
+        self.assertIn("Use <stdio.h> only.", text)
+        self.assertNotIn("color:red", text)
+        self.assertNotIn("var x", text)
+        self.assertNotIn("<b>", text)
+
+    def test_subtitles_are_read_as_text(self):
+        subtitles = "1\n00:00:01,000 --> 00:00:03,000\n今天我們講積分\n".encode("utf-8")
+        text = self.read("lecture.srt", subtitles, mimetype="application/x-subrip")[0]
+        self.assertIn("今天我們講積分", text)
+
+    def test_one_page_is_called_a_page(self):
+        text = self.read("one.pdf", make_pdf(["Only page"]), mimetype="application/pdf")[0]
+        self.assertIn("Showing page 1 of 1.", text)

@@ -155,6 +155,7 @@ The password then lives in the server's environment: keep the env file readable 
 | `MOODLE_TOKEN_FILE` | one of these | The token file `moodle-mcp-login` writes (default `~/.config/moodle-mcp/token.json`). Used when `MOODLE_TOKEN` is not set |
 | `MOODLE_SSO_USERNAME` | no | With `MOODLE_SSO_PASSWORD`, turns on automatic sign-in (see above) |
 | `MOODLE_SSO_PASSWORD` | no | The SSO password for automatic sign-in |
+| `MOODLE_MCP_TIMEZONE` | no | Time zone for dates and for what counts as today and this week, as an IANA name. Default `Asia/Taipei` |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
 
 Requests send the token in the POST body, not the URL, so it stays out of proxy and access logs.

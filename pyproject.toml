@@ -7,6 +7,7 @@ requires-python = ">=3.10"
 dependencies = [
     "glom>=24.11.0",
     "mcp[cli]>=2.3.0,<3",
+    "openpyxl>=3.1",
     "pillow>=10",
     "pypdf>=5",
     "pypdfium2>=4.30",
@@ -14,6 +15,7 @@ dependencies = [
     "python-dotenv>=1.1.0",
     "python-pptx>=1.0",
     "requests>=2.32.3",
+    "tzdata>=2024.1",
 ]
 
 [project.scripts]
