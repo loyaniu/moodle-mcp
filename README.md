@@ -28,7 +28,7 @@ The server exposes the following tools.
 | Tool | Description |
 | --- | --- |
 | `list_course_files` | List a course's files with module IDs, names, types, sizes and dates; `readable` marks the ones `read_course_file` can open |
-| `read_course_file` | Return a file's text (PDF, .docx, .pptx, plain text, source code) or the image itself, without saving anything to disk |
+| `read_course_file` | Return a file's text (PDF, .docx, .pptx, plain text, source code) or the image itself, or PDF pages as images, without saving anything to disk |
 
 ### Assignments & deadlines
 
@@ -172,7 +172,11 @@ written to disk.
 - Images are resized to at most 1568 px on the long edge and 1 MiB.
 - Limits: 25 MiB per file and 60 seconds to fetch it. Redirects and files on other hosts are refused,
   and tokens are never returned.
-- Not supported: scanned PDFs without a text layer, legacy `.doc`/`.ppt`, spreadsheets and archives.
+- `as_images=true` returns PDF pages as images instead (up to 5 per call, 1568 px JPEG, at most
+  400 KiB each and 1.5 MB per call), for scanned PDFs, formulas, diagrams and slide layouts. Claude
+  connectors accept text and image tool results only: a PDF returned as a binary resource is refused,
+  and file transfers need a connector listed in the Connectors Directory.
+- Not supported: legacy `.doc`/`.ppt`, spreadsheets and archives.
 
 ## Development
 

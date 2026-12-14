@@ -220,6 +220,66 @@ class FileToolTests(unittest.TestCase):
                     files._parse_pages(bad, 3)
         self.assertEqual(files._ranges([0, 1, 2, 5]), "1-3, 6")
 
+    def page_images(self, result):
+        images = [part for part in result if isinstance(part, Image)]
+        labels = [part for part in result[1:] if isinstance(part, str)]
+        return result[0], labels, images
+
+    def test_pdf_pages_as_images(self):
+        data = make_pdf([f"Page {n} " * 20 for n in range(1, 4)])
+        header, labels, images = self.page_images(
+            self.read("notes.pdf", data, "application/pdf", as_images=True))
+        self.assertIn("Showing pages 1-3 of 3 as images.", header)
+        self.assertEqual(labels, ["--- Page 1 ---", "--- Page 2 ---", "--- Page 3 ---"])
+        for image in images:
+            self.assertEqual(image.to_image_content().mime_type, "image/jpeg")
+            picture = PILImage.open(io.BytesIO(image.data))
+            self.assertEqual(max(picture.size), files.IMAGE_MAX_EDGE)
+            self.assertLess(picture.convert("L").getextrema()[0], 128)  # the text was drawn
+
+    def test_page_images_stop_after_five_and_say_how_to_continue(self):
+        data = make_pdf([f"P{n}" for n in range(1, 9)])
+        header, labels, images = self.page_images(
+            self.read("notes.pdf", data, "application/pdf", as_images=True, pages="2-"))
+        self.assertEqual(len(images), 5)
+        self.assertIn("Showing pages 2-6 of 8 as images.", header)
+        self.assertIn('pages="7-"', header)
+
+    def test_heavy_pages_are_compressed_and_capped(self):
+        frames = [PILImage.effect_noise((1600, 1200), 100).convert("RGB") for _ in range(6)]
+        output = io.BytesIO()
+        frames[0].save(output, format="PDF", save_all=True, append_images=frames[1:])
+        header, _, images = self.page_images(
+            self.read("scan.pdf", output.getvalue(), "application/pdf", as_images=True))
+        sizes = [len(image.data) for image in images]
+        self.assertTrue(all(size <= files.PAGE_IMAGE_MAX_BYTES for size in sizes))
+        self.assertLessEqual(sum(sizes), files.PAGE_IMAGES_TOTAL_BYTES)
+        self.assertIn("as images.", header)
+        if len(images) < 5:
+            self.assertIn(f'pages="{len(images) + 1}-"', header)
+
+    def test_as_images_needs_a_pdf_or_an_image(self):
+        with self.assertRaises(files.FileReadError):
+            self.read_without_fetch("hw3.docx", as_images=True)
+        header, image = self.read("diagram.png", make_png(), "image/png", as_images=True)
+        self.assertIsInstance(image, Image)
+
+    def test_scanned_pdf_note_points_to_images(self):
+        [text] = self.read("scan.pdf", make_pdf(["", ""]), "application/pdf")
+        self.assertIn("as_images=true", text)
+
+    def test_broken_pdf_as_images_is_a_readable_error(self):
+        with self.assertRaises(files.FileReadError):
+            self.read("broken.pdf", b"%PDF-1.4 nope", "application/pdf", as_images=True)
+
+    def read_without_fetch(self, filename, **kwargs):
+        with patch.object(files, "get_moodle_api_data", return_value=self.contents(filename)):
+            with patch.object(files.requests, "post") as post:
+                try:
+                    return files.read_course_file(42, 7, **kwargs)
+                finally:
+                    post.assert_not_called()
+
     def test_malformed_files_give_a_readable_error(self):
         with self.assertRaises(files.FileReadError) as caught:
             self.read("broken.pdf", b"%PDF-1.4 not really a pdf", "application/pdf")

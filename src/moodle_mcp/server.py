@@ -21,16 +21,20 @@ def list_course_files(courseid: int) -> list[files.CourseFile]:
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
                      filepath: str | None = None, pages: str | None = None,
-                     offset: int = 0, max_chars: int = files.DEFAULT_MAX_CHARS) -> list[str | Image]:
+                     offset: int = 0, max_chars: int = files.DEFAULT_MAX_CHARS,
+                     as_images: bool = False) -> list[str | Image]:
     """Read a course file's contents: text from PDF, .docx, .pptx, plain text and source code; images as images.
 
     Use list_course_files to find moduleid and filename; pass filepath when a folder has
     duplicate names. For PDFs and slides, pages selects pages or slides ("3", "2-5", "1,4,7-",
     1-based). For other text, offset is the character to start from. max_chars caps the
     text returned (default 60000, at most 140000); the header says how to get the rest.
-    Nothing is saved to disk. Scanned PDFs have no text to extract. Limit 25 MiB per file.
+
+    as_images=true returns PDF pages as images (up to 5 per call) instead of text: use it for
+    scanned PDFs, formulas, diagrams and slide layouts, with pages to pick which ones. Text is
+    cheaper for plain prose. Nothing is saved to disk. Limit 25 MiB per file.
     """
-    return files.read_course_file(courseid, moduleid, filename, filepath, pages, offset, max_chars)
+    return files.read_course_file(courseid, moduleid, filename, filepath, pages, offset, max_chars, as_images)
 
 
 @mcp.tool()
