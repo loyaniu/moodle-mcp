@@ -90,6 +90,8 @@ Go to Claude > Settings > Developer > Edit Config > claude_desktop_config.json t
 }
 ```
 
+You can also generate this block with your own values using `get_moodle_token.py` (see [Getting your Moodle token](#getting-your-moodle-token)).
+
 Restart Claude after changing the config or updating the server, so it picks up the new tools.
 
 ### Method 2: From a local clone, using the `mcp` CLI
@@ -102,9 +104,31 @@ Restart Claude after changing the config or updating the server, so it picks up 
 
 ### Getting your Moodle token
 
+Pick whichever option suits you. All of them need the Moodle mobile web service to be enabled on your Moodle; if it is not, ask your Moodle administrator.
+
+**Option A: token management page**
+
 1. Navigate to your Moodle token management page `https://{your-moodle-url}/user/managetoken.php`
 2. Use the token with `Moodle mobile web service` in the `Service` column
 3. Add this token to your `.env` file, or to the `env` block of your Claude config
+
+**Option B: manually, when you sign in through SSO and the page above shows no token**
+
+1. Sign in to your Moodle in your browser.
+2. Open the developer tools (F12, or Cmd+Option+I on macOS), go to the **Network** tab and enable **Preserve log**.
+3. In the same tab, open `https://{your-moodle-url}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=12345&urlscheme=mmtest`
+4. The browser cannot open `mmtest://` and shows nothing useful, which is expected. In the Network tab, click the `launch.php` request (status 302 or 303) and copy the `Location` response header, which looks like `mmtest://token=<base64>`.
+5. Decode the base64 part. On macOS or Linux: `echo "<base64>" | base64 -d`. On Windows (PowerShell): `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("<base64>"))`. The result looks like `siteid:::TOKEN:::privatetoken`: the token is the middle part.
+
+**Option C: with the script `get_moodle_token.py` (does the same as option B automatically)**
+
+```bash
+python3 get_moodle_token.py   # py on Windows
+```
+
+A browser window opens on your Moodle: sign in as usual (SSO included) and the window closes by itself. The script checks the token against Moodle, then prints the `mcpServers` block to add to your MCP client, with your values filled in. It needs Python 3.9+. On first run it installs Playwright in `~/.moodle-token-helper` (nothing else on your system is touched) and uses your installed Chrome or Edge, or downloads Chromium once.
+
+Treat the token like a password: do not share it or commit it.
 
 ## Configuration
 
