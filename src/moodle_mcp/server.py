@@ -24,8 +24,8 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
                      filepath: str | None = None, pages: str | None = None,
                      offset: int = 0, max_chars: int = files.DEFAULT_MAX_CHARS,
                      as_images: bool = False) -> list[str | Image]:
-    """Read a course file: text from PDF, .docx (equations included), .pptx, .xlsx, web pages, subtitles,
-    plain text and source code; images as images.
+    """Read a course file: text from PDF, .docx and .pptx (equations included), .xlsx, web pages,
+    subtitles, plain text and source code; images as images.
 
     Use list_course_files to find moduleid and filename; pass filepath when a folder has
     duplicate names. For PDFs and slides, pages selects pages or slides ("3", "2-5", "1,4,7-",
@@ -34,7 +34,8 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
 
     as_images=true returns PDF pages as images (up to 5 per call) instead of text: use it for
     scanned PDFs, formulas, diagrams and slide layouts, with pages to pick which ones. Text is
-    cheaper for plain prose. Nothing is saved to disk. Limit 25 MiB per file.
+    cheaper for plain prose. In text mode, up to 3 pages without a text layer come back as images
+    too, and the header names the rest. Nothing is saved to disk. Limit 25 MiB per file.
     """
     return files.read_course_file(courseid, moduleid, filename, filepath, pages, offset, max_chars, as_images)
 

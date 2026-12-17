@@ -1,7 +1,12 @@
+from collections.abc import Callable
+import copy
 from enum import Enum
+import hashlib
 import json
 import re
 from pathlib import Path
+import threading
+import time
 
 import requests
 from glom import delete
@@ -18,6 +23,14 @@ LOGIN_HINT = "Run moodle-mcp-login to get a new token."
 INVALID_TOKEN_CODES = {"invalidtoken", "invalidtokenexpired"}
 
 _token_cache: tuple[str, float, str] | None = None
+
+CACHE_ENV = "MOODLE_MCP_CACHE"
+CACHE_MAX_ENTRIES = 512
+_CACHE_DISABLED_VALUES = {"0", "false", "off"}
+
+_cache_lock = threading.Lock()
+_api_cache: dict[tuple[str, str, str], tuple[float, object]] = {}
+_clear_hooks: list[Callable[[], None]] = []
 
 
 class MoodleAPIError(ToolError):
@@ -111,6 +124,92 @@ class APIFunction(Enum):
     mod_bigbluebuttonbn_get_bigbluebuttonbns_by_courses = "mod_bigbluebuttonbn_get_bigbluebuttonbns_by_courses"
 
 
+# Per-function in-process cache lifetimes in seconds (read-only calls only). Nothing refreshes the
+# cache in the background, so lifetimes stay short: a new file, grade or assignment shows up within
+# minutes, and the cache still spares Moodle the bursts of identical calls one question makes.
+CACHE_TTL: dict[APIFunction, int] = {
+    APIFunction.core_webservice_get_site_info: 21600,
+    APIFunction.core_enrol_get_users_courses: 1800,
+    APIFunction.core_course_get_contents: 300,
+    APIFunction.mod_assign_get_assignments: 300,
+    APIFunction.mod_assign_get_submission_status: 60,
+    APIFunction.gradereport_overview_get_course_grades: 300,
+    APIFunction.gradereport_user_get_grade_items: 300,
+    APIFunction.core_calendar_get_calendar_upcoming_view: 300,
+    APIFunction.mod_forum_get_forums_by_courses: 600,
+    APIFunction.mod_forum_get_forum_discussions: 120,
+    APIFunction.core_completion_get_course_completion_status: 300,
+    APIFunction.mod_quiz_get_quizzes_by_courses: 600,
+}
+
+
+def cache_enabled() -> bool:
+    """Whether in-process caching is enabled (disabled by MOODLE_MCP_CACHE=0/false/off)."""
+    raw = getenv(CACHE_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _CACHE_DISABLED_VALUES
+
+
+def register_cache_clear(callback: Callable[[], None]) -> None:
+    """Register a callback invoked by clear_cache()."""
+    _clear_hooks.append(callback)
+
+
+def clear_cache() -> None:
+    """Clear the in-process Moodle API cache and any registered sub-caches."""
+    with _cache_lock:
+        _api_cache.clear()
+    for hook in list(_clear_hooks):
+        hook()
+
+
+def forget(function: APIFunction, params: dict | None = None) -> None:
+    """Drop the cached answers of one call, for every token, when they turned out to be stale."""
+    serialized = json.dumps(params or {}, sort_keys=True, separators=(",", ":"), default=str)
+    with _cache_lock:
+        for key in [k for k in _api_cache if k[1] == function.value and k[2] == serialized]:
+            del _api_cache[key]
+
+
+def _cache_key(token: str, function: APIFunction, params: dict | None) -> tuple[str, str, str]:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    serialized = json.dumps(params or {}, sort_keys=True, separators=(",", ":"), default=str)
+    return (token_hash, function.value, serialized)
+
+
+def _cached_call(function: APIFunction, params: dict | None, token: str, timeout: float = 30):
+    ttl = CACHE_TTL.get(function)
+    if not ttl or not cache_enabled():
+        return _call(function, params, token, timeout)
+
+    key = _cache_key(token, function, params)
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _api_cache.get(key)
+        if entry is not None:
+            expires_at, cached = entry
+            if now < expires_at:
+                return copy.deepcopy(cached)
+            del _api_cache[key]
+
+    data = _call(function, params, token, timeout)
+
+    now = time.monotonic()
+    with _cache_lock:
+        if key in _api_cache:
+            del _api_cache[key]
+        elif len(_api_cache) >= CACHE_MAX_ENTRIES:
+            expired = [k for k, (exp, _) in _api_cache.items() if now >= exp]
+            for k in expired:
+                del _api_cache[k]
+            while len(_api_cache) >= CACHE_MAX_ENTRIES:
+                del _api_cache[next(iter(_api_cache))]
+        _api_cache[key] = (now + ttl, copy.deepcopy(data))
+
+    return copy.deepcopy(data)
+
+
 # Fields not needed for specific API functions
 # Using `glom` to extract fields not needed
 DELETE_FIELDS = {
@@ -171,11 +270,11 @@ def get_moodle_api_data(
 ):
     token = _current_token()
     try:
-        data = _call(function, params, token, timeout)
+        data = _cached_call(function, params, token, timeout)
     except MoodleAPIError as e:
         if e.error_code not in INVALID_TOKEN_CODES or not autologin.enabled():
             raise
-        data = _call(function, params, autologin.refresh(token), timeout)
+        data = _cached_call(function, params, autologin.refresh(token), timeout)
 
     if use_original_data:
         return data

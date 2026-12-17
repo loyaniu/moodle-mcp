@@ -6,10 +6,14 @@ downloading, ``read_course_file`` fetches a file into memory and returns its tex
 or the image itself.
 """
 
+from collections import OrderedDict
+import hashlib
 import html
 import io
 from pathlib import PurePosixPath
 import re
+import struct
+import threading
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -19,7 +23,17 @@ import requests
 from typing_extensions import TypedDict
 
 from .activities import html_to_text
-from .moodle import APIFunction, MOODLE_URL, MoodleAPIError, get_moodle_api_data, get_token
+from .moodle import (
+    APIFunction,
+    MOODLE_URL,
+    MoodleAPIError,
+    cache_enabled,
+    forget,
+    get_moodle_api_data,
+    get_token,
+    register_cache_clear,
+)
+from .utils import getenv
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 # Cloudflare and other proxies cut requests off at about 100 seconds; leave room to parse.
@@ -32,8 +46,97 @@ IMAGE_MAX_BYTES = 1024 * 1024
 IMAGE_MAX_PIXELS = 50_000_000
 # PDF pages rendered as images: Claude reads images up to 1568 px on the long edge best.
 PAGE_IMAGE_MAX_PAGES = 5
+AUTO_IMAGE_MAX_PAGES = 3
 PAGE_IMAGE_MAX_BYTES = 400 * 1024
 PAGE_IMAGES_TOTAL_BYTES = 1_500_000
+
+FILE_CACHE_MB_ENV = "MOODLE_MCP_FILE_CACHE_MB"
+DEFAULT_FILE_CACHE_MB = 64
+FILE_CACHE_TTL = 600
+
+MATHTYPE_MAX_BYTES = 1024 * 1024
+MATHTYPE_MAX_STREAM = 65536
+MATHTYPE_MAX_DEPTH = 40
+
+_file_cache_lock = threading.Lock()
+_file_cache: OrderedDict[tuple[str, str, int, int], tuple[float, bytes]] = OrderedDict()
+_file_cache_bytes = 0
+
+
+def clear_cache() -> None:
+    """Clear the in-process fetched file byte cache."""
+    global _file_cache_bytes
+    with _file_cache_lock:
+        _file_cache.clear()
+        _file_cache_bytes = 0
+
+
+register_cache_clear(clear_cache)
+
+
+def _file_cache_budget() -> int:
+    """Return the file byte cache budget in bytes, or 0 when caching is disabled."""
+    if not cache_enabled():
+        return 0
+    raw = getenv(FILE_CACHE_MB_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_FILE_CACHE_MB * 1024 * 1024
+    try:
+        mb = float(raw.strip())
+    except ValueError:
+        return DEFAULT_FILE_CACHE_MB * 1024 * 1024
+    if mb <= 0:
+        return 0
+    return int(mb * 1024 * 1024)
+
+
+def _file_cache_key(token: str, url: str, metadata: dict) -> tuple[str, str, int, int]:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    parts = urlsplit(url)
+    url_no_query = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return (
+        token_hash,
+        url_no_query,
+        int(metadata.get("filesize") or 0),
+        int(metadata.get("timemodified") or 0),
+    )
+
+
+def _file_cache_get(key: tuple[str, str, int, int]) -> bytes | None:
+    global _file_cache_bytes
+    now = time.monotonic()
+    with _file_cache_lock:
+        entry = _file_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, data = entry
+        if now >= expires_at:
+            _file_cache.pop(key)
+            _file_cache_bytes -= len(data)
+            return None
+        _file_cache.move_to_end(key)
+        return data
+
+
+def _file_cache_put(key: tuple[str, str, int, int], data: bytes, budget: int) -> None:
+    global _file_cache_bytes
+    if budget <= 0 or len(data) > budget // 4:
+        return
+    now = time.monotonic()
+    with _file_cache_lock:
+        expired = [k for k, (exp, _) in _file_cache.items() if now >= exp]
+        for k in expired:
+            _, old = _file_cache.pop(k)
+            _file_cache_bytes -= len(old)
+        if key in _file_cache:
+            _, old = _file_cache.pop(key)
+            _file_cache_bytes -= len(old)
+        while _file_cache and _file_cache_bytes + len(data) > budget:
+            _, old = _file_cache.popitem(last=False)
+            _file_cache_bytes -= len(old)
+        if _file_cache_bytes + len(data) <= budget:
+            _file_cache[key] = (now + FILE_CACHE_TTL, data)
+            _file_cache_bytes += len(data)
 
 PDF_EXTENSIONS = {".pdf"}
 WORD_EXTENSIONS = {".docx"}
@@ -157,6 +260,12 @@ def _fetch(metadata: dict, fileurl: str) -> bytes:
         raise FileReadError(f"File is larger than the {MAX_FILE_BYTES // (1024 * 1024)} MiB read limit")
     url = _file_url(fileurl)
     token = get_token()
+    budget = _file_cache_budget()
+    cache_key = _file_cache_key(token, url, metadata) if budget > 0 else None
+    if cache_key is not None:
+        cached = _file_cache_get(cache_key)
+        if cached is not None:
+            return cached
     started = time.monotonic()
     try:
         # The token goes in the POST body, which Moodle reads like the query string, so it
@@ -189,6 +298,8 @@ def _fetch(metadata: dict, fileurl: str) -> bytes:
         raise FileReadError("Moodle returned an empty file")
     if metadata["filesize"] and len(data) != metadata["filesize"]:
         raise FileReadError("Fetched size does not match Moodle file metadata")
+    if cache_key is not None:
+        _file_cache_put(cache_key, data, _file_cache_budget())
     return data
 
 
@@ -238,25 +349,341 @@ def _read_pdf(data: bytes, pages: str | None, max_chars: int):
         raise FileReadError("The PDF is password protected")
     total = len(reader.pages)
     indexes = _parse_pages(pages, total)
-    text, shown, next_page = _collect_pages(
-        "Page", lambda i: reader.pages[i].extract_text() or "", indexes, max_chars)
-    notes = []
-    if not re.sub(r"--- Page \d+ ---|\s", "", text):
-        notes.append("No text layer on these pages; the PDF is probably scanned images. "
-                     "Call again with as_images=true to see the pages.")
-    return text, total, shown, next_page, notes
+    extracted: dict[int, str] = {}
+
+    def page_text(index: int) -> str:
+        if index not in extracted:
+            extracted[index] = reader.pages[index].extract_text() or ""
+        return extracted[index]
+
+    text, shown, next_page = _collect_pages("Page", page_text, indexes, max_chars)
+    blank_pages = [index for index in shown if not extracted.get(index, "").strip()]
+    return text, total, shown, next_page, blank_pages
 
 
-def _shape_text(shape) -> list[str]:
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_EQUATION_OLE_RE = re.compile(r"equation|mathtype|dsmt", re.IGNORECASE)
+_IMAGE_FILENAME_RE = re.compile(r"^[^\\/:*?\"<>|\n]+\.(png|jpe?g|gif|bmp|tiff?|emf|wmf|svg|webp)$", re.IGNORECASE)
+_GENERIC_EQUATION_ALT_RE = re.compile(r"^(mathtype|equation|object)( equation)?[ 0-9]*$", re.IGNORECASE)
+
+
+def _parse_mtef(data: bytes) -> str:
+    """Parse an MTEF 5 equation stream into a LaTeX-ish formula string."""
+    pos = 5
+
+    def byte() -> int:
+        nonlocal pos
+        if pos >= len(data):
+            raise ValueError("Incomplete equation")
+        value = data[pos]
+        pos += 1
+        return value
+
+    def word() -> int:
+        lo = byte()
+        hi = byte()
+        return lo + 256 * hi
+
+    def integer() -> int:
+        n = byte()
+        return word() if n == 255 else n
+
+    def string() -> None:
+        while byte():
+            pass
+
+    def preferences() -> None:
+        byte()
+        for _ in range(2):
+            count = byte()
+            while count > 0:
+                n = byte()
+                if (n & 15) == 15:
+                    count -= 1
+                if n >= 240:
+                    count -= 1
+        for _ in range(byte()):
+            if integer():
+                byte()
+
+    def read_list(depth: int) -> list[str]:
+        nonlocal pos
+        if depth > MATHTYPE_MAX_DEPTH:
+            raise ValueError("Equation nesting limit")
+        parts: list[str] = []
+        while True:
+            tag = byte()
+            if tag == 0:
+                break
+            if 10 <= tag <= 14:
+                continue
+            if tag == 17:
+                integer()
+                string()
+                continue
+            if tag == 18:
+                preferences()
+                continue
+            if tag == 19:
+                string()
+                continue
+            if tag == 8:
+                integer()
+                byte()
+                continue
+            if tag == 15:
+                integer()
+                continue
+            flags = byte()
+            if flags & 8:
+                x, y = byte(), byte()
+                if x == 128 and y == 128:
+                    if pos + 4 > len(data):
+                        raise ValueError("Incomplete equation")
+                    pos += 4
+            if tag == 1 and not (flags & 6):
+                parts.append("" if flags & 1 else "".join(read_list(depth + 1)))
+            elif tag == 2 and not (flags & 33):
+                integer()
+                code = word()
+                if flags & 4:
+                    byte()
+                if flags & 16:
+                    word()
+                if code < 32 or (0xD800 <= code < 0xF900):
+                    raise ValueError("Unknown symbol")
+                parts.append(chr(code))
+            elif tag == 3:
+                selector = byte()
+                variation = byte()
+                if variation & 128:
+                    byte()
+                byte()
+                slots = read_list(depth + 1)
+                a = slots[0] if len(slots) > 0 else ""
+                b = slots[1] if len(slots) > 1 else ""
+                if selector == 11 and a and b:
+                    parts.append(f"\\frac{{{a}}}{{{b}}}")
+                elif selector == 10 and a:
+                    parts.append(f"\\sqrt[{b}]{{{a}}}" if b else f"\\sqrt{{{a}}}")
+                elif selector == 27 and a:
+                    parts.append(f"_{{{a}}}")
+                elif selector == 28 and (b or a):
+                    parts.append(f"^{{{b or a}}}")
+                elif selector == 29 and a and b:
+                    parts.append(f"_{{{a}}}^{{{b}}}")
+                else:
+                    raise ValueError("Unsupported template")
+            else:
+                raise ValueError("Unsupported record")
+        return parts
+
+    string()
+    byte()
+    return "".join(read_list(0))
+
+
+def _parse_mathtype(data: bytes | None) -> str | None:
+    """Extract and parse an MTEF 5 Equation Native stream from an OLE compound file."""
+    if not data or len(data) < 2 or len(data) > MATHTYPE_MAX_BYTES or data[0] != 0xD0 or data[1] != 0xCF:
+        return None
+    try:
+        import olefile
+
+        with olefile.OleFileIO(io.BytesIO(data)) as ole:
+            stream_path = None
+            if ole.exists("Equation Native"):
+                stream_path = "Equation Native"
+            else:
+                for entry in ole.listdir():
+                    if entry and entry[-1] == "Equation Native":
+                        stream_path = entry
+                        break
+            if stream_path is None:
+                return None
+            stream = ole.openstream(stream_path).read()
+        if len(stream) <= 28 or stream[0] != 28 or stream[28] != 5:
+            return None
+        size = struct.unpack_from("<I", stream, 8)[0]
+        if size == 0 or size > MATHTYPE_MAX_STREAM or size + 28 > len(stream):
+            return None
+        formula = _parse_mtef(stream[28 : 28 + size])
+        return formula or None
+    except Exception:
+        return None
+
+
+def _equation_alt_text(shape_el) -> str | None:
+    for node in shape_el.xpath('.//*[local-name()="cNvPr"]'):
+        for attr in ("descr", "title"):
+            value = (node.get(attr) or "").strip()
+            if value and not _GENERIC_EQUATION_ALT_RE.match(value):
+                return value
+    return None
+
+
+def _pic_alt_text(pic_el) -> str | None:
+    nodes = pic_el.xpath('.//*[local-name()="cNvPr"]')
+    if not nodes:
+        return None
+    descr = (nodes[0].get("descr") or "").strip()
+    # Inserting a picture often leaves its file name as the description: that says nothing.
+    if _IMAGE_FILENAME_RE.match(descr):
+        return None
+    return descr or None
+
+
+def _handle_ole_object(ole_el, shape_el, slide_part, slide_number: int, lines: list[str]) -> None:
+    formula = None
+    rid = ole_el.get(f"{{{R_NS}}}id")
+    if not rid:
+        for key, value in ole_el.attrib.items():
+            if key.rsplit("}", 1)[-1] == "id":
+                rid = value
+                break
+    if rid and slide_part is not None:
+        try:
+            rel = slide_part.rels.get(rid)
+            if rel is not None and not rel.is_external:
+                formula = _parse_mathtype(rel.target_part.blob)
+        except Exception:
+            formula = None
+    if formula:
+        lines.append(f"${formula}$")
+        return
+    ident = " ".join(filter(None, [ole_el.get("progId"), ole_el.get("name")]))
+    if not _EQUATION_OLE_RE.search(ident):
+        return
+    alt = _equation_alt_text(shape_el)
+    lines.append(alt or f"[MathType equation unavailable on slide {slide_number}]")
+
+
+def _walk_ole_objects(node, shape_el, slide_part, slide_number: int, lines: list[str]) -> None:
+    """Walk XML inside a shape for p:oleObj nodes, taking mc:Choice before mc:Fallback."""
+    _, tag = _local(node)
+    if tag == "AlternateContent":
+        before = len(lines)
+        choices = [child for child in node if _local(child)[1] == "Choice"]
+        fallbacks = [child for child in node if _local(child)[1] == "Fallback"]
+        for branch in choices + fallbacks:
+            _walk_ole_objects(branch, shape_el, slide_part, slide_number, lines)
+            if len(lines) > before:
+                return
+        return
+    if tag == "oleObj":
+        _handle_ole_object(node, shape_el, slide_part, slide_number, lines)
+        return
+    for child in node:
+        _walk_ole_objects(child, shape_el, slide_part, slide_number, lines)
+
+
+def _drawing_text(node) -> str:
+    """Text of part of a slide paragraph: runs, fields, line breaks and Office Math equations."""
+    namespace, tag = _local(node)
+    if namespace == M_NS:
+        return _math_text(node)
+    if tag == "AlternateContent":
+        # PowerPoint keeps an equation in mc:Choice and a picture of it in mc:Fallback.
+        for name in ("Choice", "Fallback"):
+            for branch in node:
+                if _local(branch)[1] == name:
+                    text = "".join(_drawing_text(child) for child in branch)
+                    if text.strip():
+                        return text
+        return ""
+    if tag == "t":
+        return node.text or ""
+    if tag == "br":
+        return "\n"
+    if tag.endswith("Pr"):
+        return ""
+    return "".join(_drawing_text(child) for child in node)
+
+
+def _xml_txbody_text(txbody) -> str:
+    paragraphs = [_drawing_text(p) for p in txbody.xpath('./*[local-name()="p"]')]
+    return "\n".join(paragraphs).strip()
+
+
+def _xml_shape_text(el) -> list[str]:
+    lines: list[str] = []
+    for txbody in el.xpath('./*[local-name()="txBody"]'):
+        text = _xml_txbody_text(txbody)
+        if text:
+            lines.append(text)
+    for tbl in el.xpath('.//*[local-name()="tbl"]'):
+        for tr in tbl.xpath('./*[local-name()="tr"]'):
+            cells = []
+            for tc in tr.xpath('./*[local-name()="tc"]'):
+                txbodies = tc.xpath('./*[local-name()="txBody"]')
+                cells.append(_xml_txbody_text(txbodies[0]) if txbodies else "")
+            lines.append(" | ".join(cells))
+    return lines
+
+
+def _walk_sp_tree(parent_el, shape_map: dict, slide_part, slide_number: int, lines: list[str]) -> None:
+    """Walk slide or group shape XML in document order, handling AlternateContent, OLE and pictures."""
+    for el in parent_el:
+        _, tag = _local(el)
+        if tag in {"nvGrpSpPr", "grpSpPr", "extLst"}:
+            continue
+        if tag == "AlternateContent":
+            before = len(lines)
+            choices = [child for child in el if _local(child)[1] == "Choice"]
+            fallbacks = [child for child in el if _local(child)[1] == "Fallback"]
+            for branch in choices + fallbacks:
+                _walk_sp_tree(branch, shape_map, slide_part, slide_number, lines)
+                if len(lines) > before:
+                    break
+            continue
+        shape = shape_map.get(el)
+        if shape is not None:
+            lines.extend(_shape_text(shape, slide_part, slide_number))
+            continue
+        if tag == "grpSp":
+            _walk_sp_tree(el, {}, slide_part, slide_number, lines)
+        elif tag == "pic":
+            descr = _pic_alt_text(el)
+            if descr:
+                lines.append(f"[Image] {descr}")
+        elif tag == "oleObj":
+            _handle_ole_object(el, el, slide_part, slide_number, lines)
+        else:
+            _walk_ole_objects(el, el, slide_part, slide_number, lines)
+            lines.extend(_xml_shape_text(el))
+
+
+def _shape_text(shape, slide_part=None, slide_number: int = 1) -> list[str]:
     from pptx.enum.shapes import MSO_SHAPE_TYPE
 
-    lines = []
-    if getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.GROUP:
-        for child in shape.shapes:
-            lines.extend(_shape_text(child))
+    lines: list[str] = []
+    el = getattr(shape, "_element", None)
+    if slide_part is None:
+        slide_part = getattr(shape, "part", None)
+    try:
+        is_group = getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.GROUP
+    except NotImplementedError:
+        is_group = False
+    if is_group:
+        if el is not None:
+            child_map = {child._element: child for child in shape.shapes}
+            _walk_sp_tree(el, child_map, slide_part, slide_number, lines)
+        else:
+            for child in shape.shapes:
+                lines.extend(_shape_text(child, slide_part, slide_number))
         return lines
-    if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
-        lines.append(shape.text_frame.text.strip())
+    if el is not None:
+        _, tag = _local(el)
+        if tag == "pic":
+            descr = _pic_alt_text(el)
+            if descr:
+                lines.append(f"[Image] {descr}")
+            return lines
+        _walk_ole_objects(el, el, slide_part, slide_number, lines)
+    if getattr(shape, "has_text_frame", False):
+        text = _xml_txbody_text(shape.text_frame._txBody)
+        if text:
+            lines.append(text)
     if getattr(shape, "has_table", False):
         for row in shape.table.rows:
             lines.append(" | ".join(cell.text.strip() for cell in row.cells))
@@ -270,7 +697,9 @@ def _read_pptx(data: bytes, pages: str | None, max_chars: int):
 
     def slide_text(index: int) -> str:
         slide = slides[index]
-        lines = [line for shape in slide.shapes for line in _shape_text(shape)]
+        lines: list[str] = []
+        shape_map = {shape._element: shape for shape in slide.shapes}
+        _walk_sp_tree(slide.shapes._spTree, shape_map, slide.part, index + 1, lines)
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
             notes = slide.notes_slide.notes_text_frame.text.strip()
             if notes:
@@ -531,6 +960,23 @@ def _header(courseid: int, metadata: dict, extra: str = "") -> str:
     return line + (f"\n{extra}" if extra else "")
 
 
+def _find(courseid: int, moduleid: int, filename: str | None, filepath: str | None):
+    """The one file of a course that matches: (metadata, fileurl)."""
+    matches = [(meta, url) for meta, url in _files(courseid)
+               if meta["moduleid"] == moduleid
+               and (filename is None or meta["filename"] == filename)
+               and (filepath is None or meta["filepath"] == filepath)]
+    if len(matches) != 1:
+        raise FileReadError("File not found or ambiguous; use list_course_files and specify filename/filepath")
+    return matches[0]
+
+
+def _forget_files(courseid: int) -> None:
+    """Drop the cached file list of a course."""
+    forget(APIFunction.core_course_get_contents, {"courseid": courseid})
+    forget(APIFunction.mod_assign_get_assignments, {"courseids[0]": courseid})
+
+
 def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
                      filepath: str | None = None, pages: str | None = None,
                      offset: int = 0, max_chars: int = DEFAULT_MAX_CHARS,
@@ -539,23 +985,34 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
 
     With as_images, PDF pages come back as images instead of text.
     """
-    matches = [(meta, url) for meta, url in _files(courseid)
-               if meta["moduleid"] == moduleid
-               and (filename is None or meta["filename"] == filename)
-               and (filepath is None or meta["filepath"] == filepath)]
-    if len(matches) != 1:
-        raise FileReadError("File not found or ambiguous; use list_course_files and specify filename/filepath")
-    metadata, fileurl = matches[0]
-    kind = _kind(metadata)
-    if kind is None:
-        raise FileReadError(f"Cannot read {metadata['filename']!r}: supported types are PDF, .docx, .pptx, "
-                            ".xlsx, images, web pages, subtitles and plain text or source code "
-                            "(not .doc, .ppt, .xls, audio, video or archives)")
-    if as_images and kind not in {"pdf", "image"}:
-        raise FileReadError(f"as_images works for PDFs and image files, not {metadata['filename']!r}; "
-                            "read it as text instead")
-    max_chars = max(1000, min(int(max_chars), MAX_CHARS_LIMIT))
-    data = _fetch(metadata, fileurl)
+    for attempt in range(2):
+        # The file list may come from the cache and be out of date (a file was replaced or added):
+        # when the file is not found or does not match what Moodle sends, look again once.
+        retry = attempt == 0 and cache_enabled()
+        try:
+            metadata, fileurl = _find(courseid, moduleid, filename, filepath)
+        except FileReadError:
+            if not retry:
+                raise
+            _forget_files(courseid)
+            continue
+        kind = _kind(metadata)
+        if kind is None:
+            raise FileReadError(f"Cannot read {metadata['filename']!r}: supported types are PDF, .docx, .pptx, "
+                                ".xlsx, images, web pages, subtitles and plain text or source code "
+                                "(not .doc, .ppt, .xls, audio, video or archives)")
+        if as_images and kind not in {"pdf", "image"}:
+            raise FileReadError(f"as_images works for PDFs and image files, not {metadata['filename']!r}; "
+                                "read it as text instead")
+        max_chars = max(1000, min(int(max_chars), MAX_CHARS_LIMIT))
+        try:
+            data = _fetch(metadata, fileurl)
+        except FileReadError:
+            if not retry:
+                raise
+            _forget_files(courseid)
+            continue
+        break
 
     try:
         if as_images and kind == "pdf":
@@ -583,10 +1040,54 @@ def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | 
     if kind == "image":
         return [_header(courseid, metadata), _image(data)]
 
-    if kind in {"pdf", "pptx"}:
-        reader = _read_pdf if kind == "pdf" else _read_pptx
-        text, total, shown, next_page, notes = reader(data, pages, max_chars)
-        extra = f"Showing {_label('page' if kind == 'pdf' else 'slide', shown)} {_ranges(shown)} of {total}."
+    if kind == "pdf":
+        text, total, shown, next_page, blank_pages = _read_pdf(data, pages, max_chars)
+        extra = f"Showing {_label('page', shown)} {_ranges(shown)} of {total}."
+        if next_page:
+            extra += f" Truncated at {max_chars} characters; call again with pages=\"{next_page}-\" for the rest."
+        notes: list[str] = []
+        attached_images: list[tuple[int, Image]] = []
+        attached_indexes: list[int] = []
+        if blank_pages:
+            if int(offset) <= 0:
+                target_pages = blank_pages[:AUTO_IMAGE_MAX_PAGES]
+                pages_spec = ",".join(str(i + 1) for i in target_pages)
+                try:
+                    attached_images, _, attached_indexes, _ = _pdf_page_images(data, pages_spec)
+                except Exception:
+                    attached_images, attached_indexes = [], []
+
+            if attached_images:
+                attached_set = set(attached_indexes)
+                remaining = [i for i in blank_pages if i not in attached_set]
+                if remaining:
+                    notes.append(
+                        f"No text layer on {_label('page', blank_pages)} {_ranges(blank_pages)}; "
+                        f"attached images of {_label('page', attached_indexes)} {_ranges(attached_indexes)}. "
+                        f"Call again with pages=\"{_ranges(remaining)}\" and as_images=true to see the rest."
+                    )
+                else:
+                    notes.append(
+                        f"No text layer on {_label('page', blank_pages)} {_ranges(blank_pages)}; "
+                        f"attached images of {_label('page', attached_indexes)} {_ranges(attached_indexes)} "
+                        f"(use pages=... as_images=true for other pages)."
+                    )
+            elif len(blank_pages) == len(shown):
+                notes.append("No text layer on these pages; the PDF is probably scanned images. "
+                             "Call again with as_images=true to see the pages.")
+            else:
+                notes.append(
+                    f"No text layer on {_label('page', blank_pages)} {_ranges(blank_pages)}; "
+                    f"call again with pages=\"{_ranges(blank_pages)}\" and as_images=true to see them."
+                )
+        result: list[str | Image] = ["\n".join([_header(courseid, metadata, extra), *notes, "", text])]
+        for index, image in attached_images:
+            result.extend([f"--- Page {index + 1} ---", image])
+        return result
+
+    if kind == "pptx":
+        text, total, shown, next_page, notes = _read_pptx(data, pages, max_chars)
+        extra = f"Showing {_label('slide', shown)} {_ranges(shown)} of {total}."
         if next_page:
             extra += f" Truncated at {max_chars} characters; call again with pages=\"{next_page}-\" for the rest."
         return ["\n".join([_header(courseid, metadata, extra), *notes, "", text])]

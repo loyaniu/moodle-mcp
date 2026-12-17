@@ -134,8 +134,10 @@ class FileToolTests(unittest.TestCase):
         self.assertNotIn(TOKEN, text)
 
     def test_scanned_pdf_says_there_is_no_text(self):
-        [text] = self.read("scan.pdf", make_pdf(["", ""]), "application/pdf")
+        text, *pages = self.read("scan.pdf", make_pdf(["", ""]), "application/pdf")
         self.assertIn("No text layer", text)
+        # Pages without text come back as images too, so no second call is needed.
+        self.assertEqual(sum(isinstance(part, Image) for part in pages), 2)
 
     def test_docx_keeps_headings_and_tables_in_order(self):
         [text] = self.read("hw3.docx", make_docx())
@@ -265,7 +267,7 @@ class FileToolTests(unittest.TestCase):
         self.assertIsInstance(image, Image)
 
     def test_scanned_pdf_note_points_to_images(self):
-        [text] = self.read("scan.pdf", make_pdf(["", ""]), "application/pdf")
+        text, *_ = self.read("scan.pdf", make_pdf(["", ""]), "application/pdf")
         self.assertIn("as_images=true", text)
 
     def test_broken_pdf_as_images_is_a_readable_error(self):

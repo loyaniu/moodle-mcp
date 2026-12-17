@@ -28,7 +28,8 @@ The server exposes the following tools.
 | Tool | Description |
 | --- | --- |
 | `list_course_files` | List a course's files with module IDs, names, types, sizes and dates; `readable` marks the ones `read_course_file` can open |
-| `read_course_file` | Return a file's text (PDF, .docx, .pptx, plain text, source code) or the image itself, or PDF pages as images, without saving anything to disk |
+| `read_course_file` | Return a file's text (PDF, .docx, .pptx with MathType equations, .xlsx/.xlsm, HTML, subtitles, plain text, source code) or the image itself, or PDF pages as images, without saving anything to disk |
+| `download_course_file` | *(HTTP server only)* Issue a single-use, 5-minute HTTPS link to a course file's original bytes (up to 25 MiB) for editing, filling in, converting or saving |
 
 ### Assignments & deadlines
 
@@ -156,9 +157,11 @@ The password then lives in the server's environment: keep the env file readable 
 | `MOODLE_SSO_USERNAME` | no | With `MOODLE_SSO_PASSWORD`, turns on automatic sign-in (see above) |
 | `MOODLE_SSO_PASSWORD` | no | The SSO password for automatic sign-in |
 | `MOODLE_MCP_TIMEZONE` | no | Time zone for dates and for what counts as today and this week, as an IANA name. Default `Asia/Taipei` |
+| `MOODLE_MCP_CACHE` | no | In-process caching for read-only Moodle API calls (per-function TTL) and fetched file bytes. Enabled by default; set to `0`, `false` or `off` to disable |
+| `MOODLE_MCP_FILE_CACHE_MB` | no | Total memory budget in MiB for the in-process fetched file byte LRU cache (default `64`, 10-minute TTL; `0` disables) |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
 
-Requests send the token in the POST body, not the URL, so it stays out of proxy and access logs.
+Requests send the token in the POST body, not the URL, so it stays out of proxy and access logs. Read-only Moodle API responses are cached in memory per token with function-specific TTLs (bounded to 512 entries), and fetched course file bytes are cached in a 64 MiB LRU (10-minute TTL) so paging through a document does not re-download it.
 
 ## Reading course files
 
@@ -174,10 +177,35 @@ written to disk.
 - Limits: 25 MiB per file and 60 seconds to fetch it. Redirects and files on other hosts are refused,
   and tokens are never returned.
 - `as_images=true` returns PDF pages as images instead (up to 5 per call, 1568 px JPEG, at most
-  400 KiB each and 1.5 MB per call), for scanned PDFs, formulas, diagrams and slide layouts. Claude
-  connectors accept text and image tool results only: a PDF returned as a binary resource is refused,
-  and file transfers need a connector listed in the Connectors Directory.
-- Not supported: legacy `.doc`/`.ppt`, spreadsheets and archives.
+  400 KiB each and 1.5 MB per call), for scanned PDFs, formulas, diagrams and slide layouts. Even
+  in text mode, textless/scanned PDF pages automatically attach rendered images of the first up to
+  3 blank pages (unless `offset > 0`), with a note showing how to view the rest via `pages=...`
+  and `as_images=true`. Claude connectors accept text and image tool results only: a PDF returned
+  as a binary resource is refused, and file transfers need a connector listed in the Connectors
+  Directory.
+- PowerPoint (`.pptx`) slides extract embedded MathType (MTEF 5) equations as `$...$` LaTeX (falling
+  back to shape alt text when unavailable) as well as picture alt text (`[Image] ...`).
+- Supported: PDF, `.docx` (including Office Math equations), `.pptx`, `.xlsx`/`.xlsm` spreadsheets,
+  HTML web pages, subtitles (`.srt`, `.vtt`, `.sbv`, `.ass`, `.ssa`, `.lrc`), images, and plain text
+  or source code. Not supported: legacy `.doc`/`.ppt`/`.xls`, audio, video and archives.
+
+## Downloading course files (HTTP server)
+
+When running the Streamable HTTP server (`serve_http.py`), `download_course_file` is registered
+in addition to the stdio tools so Claude's code sandbox can fetch a file's original bytes (for
+example to edit a `.docx`, fill in a form, or convert a file) without sending the MCP bearer token:
+
+- **How it works:** `download_course_file` resolves the file on Moodle and returns an HTTPS
+  `/download/<token>` URL valid for 5 minutes and **single-use** (at most 64 outstanding links at a
+  time, 25 MiB file limit). The token is consumed on the first `GET` even if the fetch fails (`HEAD`
+  returns the headers without consuming it). Before streaming the bytes, the server re-checks Moodle
+  access, user identity, file size and modification time.
+- **Allowlist & reverse proxy:** Claude's code sandbox must be allowed to reach your server's
+  domain (`MCP_PUBLIC_HOST`) under **Settings > Capabilities** (network egress allowlist) in
+  claude.ai, and your reverse proxy must forward `/download/` as well as `/mcp` to `serve_http.py`.
+- **Logs & privacy:** Because the URL itself is the credential, treat download links as secrets and
+  note that reverse proxy (and HTTP server) access logs will contain the single-use tokens in
+  `/download/<token>` paths; restrict access to those logs or redact `/download/`.
 
 ## Development
 
