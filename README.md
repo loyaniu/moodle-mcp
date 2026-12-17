@@ -191,7 +191,19 @@ written to disk.
 
 ## Downloading course files (HTTP server)
 
-When running the Streamable HTTP server (`serve_http.py`), `download_course_file` is registered
+The Streamable HTTP server is installed with the package as the `moodle-mcp-http` command
+(also `python -m moodle_mcp.serve_http` or `uvicorn moodle_mcp.serve_http:app`). It needs
+`MOODLE_URL` and a token as above, plus `MCP_BEARER_TOKEN` (a random secret of at least 32
+characters that Claude sends as `Authorization: Bearer <secret>`), `MCP_PUBLIC_HOST` (the public
+hostname) and optionally `MCP_PORT` (default `8000`). It listens on `127.0.0.1` only, behind an
+HTTPS reverse proxy:
+
+```sh
+pip install git+https://github.com/yeyueww/moodle-mcp
+MCP_BEARER_TOKEN=... MCP_PUBLIC_HOST=moodle-mcp.example.com moodle-mcp-http
+```
+
+When running the HTTP server, `download_course_file` is registered
 in addition to the stdio tools so Claude's code sandbox can fetch a file's original bytes (for
 example to edit a `.docx`, fill in a form, or convert a file) without sending the MCP bearer token:
 
@@ -202,7 +214,7 @@ example to edit a `.docx`, fill in a form, or convert a file) without sending th
   access, user identity, file size and modification time.
 - **Allowlist & reverse proxy:** Claude's code sandbox must be allowed to reach your server's
   domain (`MCP_PUBLIC_HOST`) under **Settings > Capabilities** (network egress allowlist) in
-  claude.ai, and your reverse proxy must forward `/download/` as well as `/mcp` to `serve_http.py`.
+  claude.ai, and your reverse proxy must forward `/download/` as well as `/mcp` to `moodle-mcp-http`.
 - **Logs & privacy:** Because the URL itself is the credential, treat download links as secrets and
   note that reverse proxy (and HTTP server) access logs will contain the single-use tokens in
   `/download/<token>` paths; restrict access to those logs or redact `/download/`.

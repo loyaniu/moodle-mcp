@@ -1,8 +1,6 @@
 """Tests for single-use course file download links (downloads.py and serve_http.py)."""
 
 import logging
-from pathlib import Path
-import sys
 from unittest.mock import Mock
 from urllib.parse import unquote, urlsplit
 
@@ -11,14 +9,9 @@ import pytest
 import requests
 from starlette.testclient import TestClient
 
-from moodle_mcp import api, downloads, files, moodle, server
+from moodle_mcp import api, downloads, files, moodle, serve_http, server
 from moodle_mcp.files import FileReadError
 from moodle_mcp.moodle import APIFunction
-
-ROOT = str(Path(__file__).resolve().parent.parent)
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-import serve_http  # noqa: E402
 
 
 def make_file_response(body: bytes, content_type: str = "application/octet-stream", status: int = 200):
