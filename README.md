@@ -102,9 +102,31 @@ Restart Claude after changing the config or updating the server, so it picks up 
 
 ### Getting your Moodle token
 
-1. Navigate to your Moodle token management page `https://{your-moodle-url}/user/managetoken.php`
-2. Use the token with `Moodle mobile web service` in the `Service` column
-3. Add this token to your `.env` file, or to the `env` block of your Claude config
+Try the token page first:
+
+1. Open `https://{your-moodle-url}/user/managetoken.php`
+2. Copy the token with `Moodle mobile web service` in the `Service` column
+3. Add it to your `.env` file, or to the `env` block of your Claude config
+
+#### If the page shows no token (common with SSO)
+
+You can get the token that Moodle issues to its mobile app:
+
+1. Sign in to Moodle in a desktop browser.
+2. In the same tab, open the developer tools, go to **Network** and turn on **Preserve log**.
+3. Open this address in that tab:
+   `https://{your-moodle-url}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=1&urlscheme=moodlemcp`
+   The browser can't open the final `moodlemcp://` link. That is expected.
+4. Select the `launch.php` request and find the `Location` response header. Copy everything after `token=`.
+5. Decode it locally:
+   - macOS / Linux: `echo '<copied-value>' | base64 --decode`
+   - Windows PowerShell: `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('<copied-value>'))`
+6. The result looks like `siteid:::token` or `siteid:::token:::privatetoken`. Use the **second** part as `MOODLE_TOKEN`.
+
+If Moodle shows an error instead, your site may not allow mobile app access or browser sign-in. Ask your Moodle administrator.
+
+> [!WARNING]
+> Treat the copied value and everything it decodes to like a password. Don't paste it into online decoders, share it or commit it.
 
 ## Configuration
 
